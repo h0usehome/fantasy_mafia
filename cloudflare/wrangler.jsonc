@@ -1,0 +1,12 @@
+{
+  "name": "mafia-fantasy-telegram",
+  "main": "telegram-worker.mjs",
+  "compatibility_date": "2026-12-03",
+  "workers_dev": true,
+  "vars": {
+    "APP_URL": ""
+  },
+  "secrets": {
+    "required": ["TELEGRAM_BOT_TOKEN", "TELEGRAM_WEBHOOK_SECRET"]
+  }
+}

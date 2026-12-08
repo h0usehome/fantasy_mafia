@@ -2,11 +2,14 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import postgres from 'postgres';
+import { materialize, readRows } from './relational-read.ts';
+import { persist } from './relational-write.ts';
 import type { State } from './state.ts';
 
 type Mutation<T> = { result: T; users?: string[] };
 export interface Store {
   read(): Promise<State>;
+  hasDueNotice(now: number): Promise<boolean>;
   close(): Promise<void>;
   write<T>(mutate: (state: State) => Mutation<T>): Promise<Mutation<T>>;
 }
@@ -20,6 +23,7 @@ export function sqliteStore(filename: string, seed: () => State): Store {
   function read() { return JSON.parse(select.get()!.document as string) as State; }
   return {
     async read() { return read(); },
+    async hasDueNotice(now) { return read().outbox.some(item => item.due <= now); },
     async close() { db.close(); },
     async write(mutate) {
       db.exec('BEGIN IMMEDIATE');
@@ -37,29 +41,38 @@ export function sqliteStore(filename: string, seed: () => State): Store {
     },
   };
 }
-export async function postgresStore(url: string, seed: () => State): Promise<Store> {
-  const sql = postgres(url, { max: 5, prepare: false, connect_timeout: 10 });
-  await sql`insert into fantasy_private.state (document) values (${sql.json(seed() as unknown as Parameters<typeof sql.json>[0])}) on conflict do nothing`;
+export async function postgresStore(url: string): Promise<Store> {
+  const sql = postgres(url, { max: 5, prepare: false, connect_timeout: 10, onnotice: () => {} });
+  try {
+    await sql`select auth_user_id from fantasy_private.users limit 0`;
+  } catch (error) {
+    await sql.end();
+    throw error;
+  }
   return {
     async close() { await sql.end(); },
     async read() {
-      const [row] = await sql<{ document: State }[]>`select document from fantasy_private.state where singleton`;
-      return row.document;
+      return sql.begin('isolation level repeatable read read only', async tx => materialize(await readRows(tx)));
+    },
+    async hasDueNotice(now) {
+      const [row] = await sql<{ ready: boolean }[]>`select exists (
+        select from fantasy_private.notification_queue where status in ('pending', 'processing') and scheduled_at <= ${new Date(now).toISOString()}
+      ) as ready`;
+      return row.ready;
     },
     async write(mutate) {
       return sql.begin(async tx => {
-        await tx`set local lock_timeout = '5s'`;
-        const [row] = await tx<{ document: State }[]>`select document from fantasy_private.state where singleton for update`;
-        const state = row.document;
+        await tx`set local lock_timeout = '8s'`;
+        await tx`select pg_advisory_xact_lock(683305492, 1771400749)`;
+        const rows = await readRows(tx);
+        const before = materialize(rows);
+        const state = structuredClone(before);
         const mutation = mutate(state);
-        if (mutation.users?.length) {
-          state.revision++;
-          const users = [...new Set(mutation.users)];
-          await tx`insert into public.fantasy_signals (user_id, revision)
-            select id, 1 from auth.users where id = any(${users}::uuid[]) order by id
-            on conflict (user_id) do update set revision = public.fantasy_signals.revision + 1`;
-        }
-        await tx`update fantasy_private.state set document = ${tx.json(state as unknown as Parameters<typeof tx.json>[0])} where singleton`;
+        await persist(tx, rows, before, state);
+        const users = [...new Set((mutation.users ?? []).flatMap(id => state.people[id]?.authId ?? []))].sort();
+        if (users.length) await tx`insert into public.fantasy_signals (user_id, revision)
+          select id, 1 from auth.users where id = any(${users}::uuid[]) order by id
+          on conflict (user_id) do update set revision = public.fantasy_signals.revision + 1`;
         return mutation;
       });
     },

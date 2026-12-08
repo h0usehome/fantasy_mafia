@@ -5,8 +5,8 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { createClient } from '@supabase/supabase-js';
 import { z } from 'zod';
-import { adminView, execute, GameError, homeView, parseCommand, viewLobby } from './game.ts';
-import { demoState, emptyState } from './state.ts';
+import { adminView, execute, GameError, homeView, parseCommand, previewResults, viewLobby } from './game.ts';
+import { demoState } from './state.ts';
 import type { State } from './state.ts';
 import type { Person } from '../src/model.ts';
 import { postgresStore, sqliteStore } from './store.ts';
@@ -21,15 +21,14 @@ const origin = demo ? null : new URL(required('APP_URL'));
 if (origin && origin.protocol !== 'https:') throw new Error('APP_URL must use HTTPS');
 const secret = demo ? randomBytes(32).toString('hex') : required('SESSION_SECRET', 32);
 const token = demo ? '' : required('TELEGRAM_BOT_TOKEN');
-const webhookSecret = demo ? '' : required('TELEGRAM_WEBHOOK_SECRET', 24);
-const adminIds = new Set((process.env.TELEGRAM_ADMIN_IDS ?? '').split(',').map(id => id.trim()).filter(Boolean));
+const webhookSecret = demo ? '' : (process.env.TELEGRAM_WEBHOOK_SECRET?.trim() ?? '');
 const serviceUrl = demo ? '' : required('SUPABASE_URL');
 const publishableKey = demo ? '' : required('SUPABASE_PUBLISHABLE_KEY');
 const dataPath = resolve(process.env.DATA_DIR ?? '.data');
 const service = demo ? null : createClient(serviceUrl, required('SUPABASE_SECRET_KEY'), {
   auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
 });
-const store = demo ? sqliteStore(resolve(dataPath, 'demo.sqlite'), demoState) : await postgresStore(required('DATABASE_URL'), emptyState);
+const store = demo ? sqliteStore(resolve(dataPath, 'demo.sqlite'), demoState) : await postgresStore(required('DATABASE_URL'));
 const app = express();
 app.disable('x-powered-by');
 app.use((req, res, next) => {
@@ -37,7 +36,7 @@ app.use((req, res, next) => {
   if (req.path.startsWith('/api/')) res.set('Cache-Control', 'no-store');
   if (req.method === 'POST' && req.path.startsWith('/api/') && req.path !== '/api/telegram/webhook') {
     const allowed = origin?.origin ?? req.protocol + '://' + req.get('host');
-    if (req.headers.origin && req.headers.origin !== allowed) return next(new GameError(403, 'Недопустимый источник запроса'));
+    if ((!demo && (!req.is('application/json') || req.get('X-Mafia-Fantasy') !== '1')) || (req.headers.origin && req.headers.origin !== allowed)) return next(new GameError(403, 'Недопустимый источник запроса'));
   }
   next();
 });
@@ -63,7 +62,8 @@ function sessionUser(req: Request, state: State): Person {
   const [id, expires, signature] = raw?.split('.') ?? [];
   if (id && Number(expires) > Date.now() && signature && secureEqual(sign(id + '.' + expires), signature) && Object.hasOwn(state.people, id)) {
     const person = state.people[id];
-    return demo ? person : { ...person, admin: adminIds.has(person.telegramId ?? '') };
+    if (!demo && (person.blocked || person.test)) throw new GameError(403, 'Доступ закрыт');
+    return person;
   }
   if (demo) return state.people.u1;
   throw new GameError(401, 'Войдите через Telegram');
@@ -86,10 +86,7 @@ async function supabaseSession(telegramId: string) {
     const link = await service.auth.admin.generateLink({ type: 'magiclink', email });
     if (link.error || !link.data.properties.hashed_token) throw new GameError(502, 'Supabase Auth не создал сессию');
     const auth = createClient(serviceUrl, publishableKey, { auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false } });
-    const verified = await auth.auth.verifyOtp({
-  type: 'email',
-  token_hash: link.data.properties.hashed_token,
-});
+    const verified = await auth.auth.verifyOtp({ type: 'email', token_hash: link.data.properties.hashed_token });
     const session = verified.data.session;
     if (verified.error || !session) throw new GameError(502, 'Supabase Auth не подтвердил сессию');
     const identity = { id: session.user.id, access: session.access_token, expires: (session.expires_at ?? 0) * 1000 };
@@ -109,27 +106,33 @@ app.post('/api/session', async (req, res) => {
   }
   const user = validateTelegram(z.string().min(1).max(16_000).parse(req.body.initData), token);
   const telegramId = String(user.id);
+  const people = Object.values((await store.read()).people);
+  if (people.some(person => person.telegramId === telegramId && person.blocked)) throw new GameError(403, 'Доступ закрыт');
   const identity = await supabaseSession(telegramId);
-  await store.write(state => {
-    state.people[identity.id] = { id: identity.id, name: [user.first_name, user.last_name].filter(Boolean).join(' '),
-      telegramId, admin: adminIds.has(telegramId), avatar: user.photo_url?.startsWith('https://') ? user.photo_url : undefined };
-    return { result: true };
+  const { result } = await store.write(state => {
+    const previous = Object.values(state.people).find(person => person.telegramId === telegramId);
+    if (previous?.blocked) throw new GameError(403, 'Доступ закрыт');
+    const id = previous?.id ?? identity.id;
+    state.people[id] = { ...previous, id, name: [user.first_name, user.last_name].filter(Boolean).join(' '),
+      telegramId, authId: identity.id, username: user.username, lastSeen: new Date().toISOString(),
+      avatar: user.photo_url?.startsWith('https://') ? user.photo_url : undefined };
+    return { result: id };
   });
-  setSession(res, identity.id);
+  setSession(res, result);
   return res.json({ ok: true });
 });
 app.get('/api/realtime-token', async (req, res) => {
   const user = sessionUser(req, await store.read());
   if (!user.telegramId) throw new GameError(404, 'Сервис недоступен');
   const identity = await supabaseSession(user.telegramId);
-  if (identity.id !== user.id) throw new GameError(401, 'Откройте приложение заново из Telegram');
+  if (identity.id !== user.authId) throw new GameError(401, 'Откройте приложение заново из Telegram');
   res.json({ access: identity.access, expires: identity.expires });
 });
 app.get('/api/home', async (req, res) => {
   const state = await store.read();
   const user = sessionUser(req, state);
   const home = homeView(state, user, demo);
-  res.json({ ...home, realtime: demo ? undefined : { url: serviceUrl, key: publishableKey } });
+  res.json({ ...home, realtime: demo ? undefined : { url: serviceUrl, key: publishableKey, userId: user.authId } });
 });
 app.get('/api/lobbies/:id', async (req, res) => {
   const state = await store.read();
@@ -139,11 +142,13 @@ app.get('/api/admin', async (req, res) => {
   const state = await store.read();
   res.json(adminView(state, sessionUser(req, state)));
 });
+app.post('/api/admin/preview', async (req, res) => {
+  const state = await store.read();
+  res.json(previewResults(state, sessionUser(req, state), req.body));
+});
 app.post('/api/actions', async (req, res) => {
   const command = parseCommand(req.body);
   const { result, users } = await store.write(state => {
-    // Refresh privileges from the current server configuration.
-    if (!demo) for (const person of Object.values(state.people)) person.admin = adminIds.has(person.telegramId ?? '');
     const result = execute(state, sessionUser(req, state), command);
     return { result, users: result.users };
   });
@@ -175,7 +180,8 @@ function fileType(buffer: Buffer) {
   if (buffer.toString('ascii', 0, 4) === 'RIFF' && buffer.toString('ascii', 8, 12) === 'WEBP') return 'webp';
 }
 app.post('/api/images', async (req, res) => {
-  if (!sessionUser(req, await store.read()).admin) throw new GameError(403, 'Требуются права администратора');
+  const actor = sessionUser(req, await store.read());
+  if (!actor.admin) throw new GameError(403, 'Требуются права администратора');
   const bytes = Buffer.from(z.base64().max(4_194_304).parse(req.body.content), 'base64');
   const ext = fileType(bytes);
   if (!ext || bytes.length > 3 * 1024 * 1024) throw new GameError(400, 'Загрузите JPG, PNG или WebP до 3 МБ');
@@ -187,7 +193,8 @@ app.post('/api/images', async (req, res) => {
     await mkdir(resolve(dataPath, 'uploads'), { recursive: true });
     await writeFile(resolve(dataPath, 'uploads', name), bytes, { flag: 'wx' });
   }
-  res.json({ image: '/uploads/' + name });
+  const expiry = Date.now() + 60 * 60_000;
+  res.json({ image: '/uploads/' + name, preview: expiry + '.' + sign(actor.id + '/' + name + '/' + expiry) });
 });
 app.get('/uploads/:name', async (req, res) => {
   const name = req.params.name;
@@ -195,12 +202,21 @@ app.get('/uploads/:name', async (req, res) => {
   const state = await store.read();
   const user = sessionUser(req, state);
   const path = '/uploads/' + name;
-  const visible = user.admin || Object.values(state.tournaments).some(tournament => {
+  const canManage = (id: string) => Boolean(demo && user.admin || user.role || user.manages?.includes(id));
+  const preview = typeof req.query.preview === 'string' ? req.query.preview.split('.') : [];
+  const canPreview = user.admin && Number(preview[0]) > Date.now() &&
+    secureEqual(preview[1] ?? '', sign(user.id + '/' + name + '/' + preview[0]));
+  const visible = canPreview || Object.values(state.tournaments).some(tournament => {
+    if (tournament.test && user.role !== 'owner') return false;
+    const admin = canManage(tournament.id);
+    if (tournament.draft && !admin) return false;
     if (tournament.cover === path) return true;
-    const rooms = Object.values(state.lobbies).filter(lobby => lobby.tournamentId === tournament.id && lobby.members.includes(user.id));
-    return rooms.length > 0 && tournament.roster.some(entry => (entry.image || state.players[entry.playerId]?.image) === path)
-      || rooms.some(lobby => !['recruiting', 'draft'].includes(lobby.stage)) && tournament.abilities.some(ability => ability.image === path);
-  });
+    const rooms = Object.values(state.lobbies).filter(lobby => lobby.tournamentId === tournament.id && (
+      lobby.members.includes(user.id) || lobby.allowSpectators && ['playing', 'completed'].includes(lobby.stage)));
+    return (admin || rooms.length > 0) && tournament.roster.some(entry => (entry.image || state.players[entry.playerId]?.image) === path)
+      || (admin || rooms.some(lobby => !['recruiting', 'draft'].includes(lobby.stage))) && tournament.abilities.some(ability => ability.image === path);
+  }) || (demo && user.admin || Boolean(user.role)) && (
+    Object.values(state.players).some(player => player.image === path) || Object.values(state.abilities).some(ability => ability.image === path));
   if (!visible) throw new GameError(404, 'Изображение не найдено');
   res.set('Cache-Control', 'private, no-store');
   if (service) {
@@ -213,7 +229,7 @@ app.get('/uploads/:name', async (req, res) => {
 });
 
 app.post('/api/telegram/webhook', async (req, res) => {
-  if (demo || !origin || !secureEqual(req.get('x-telegram-bot-api-secret-token') ?? '', webhookSecret)) throw new GameError(404, 'Маршрут не найден');
+  if (demo || !origin || !webhookSecret || !secureEqual(req.get('x-telegram-bot-api-secret-token') ?? '', webhookSecret)) throw new GameError(404, 'Маршрут не найден');
   const message = req.body?.message;
   if (message?.chat?.type === 'private' && Number.isSafeInteger(message.chat.id) && /^\/start(?:\s|$)/.test(message.text ?? '')) {
     const delivery = await sendTelegram(token, String(message.chat.id), 'Соберите команду для турнира по спортивной мафии.', origin.href);
@@ -228,27 +244,34 @@ if (!demo && origin) {
     sending = true;
     try {
       const now = Date.now();
-      if (!(await store.read()).outbox.some(item => item.due <= now)) return;
+      if (!(await store.hasDueNotice(now))) return;
       const { result } = await store.write(state => {
         const next = state.outbox.find(item => item.due <= now);
         if (!next) return { result: null };
         next.attempts++;
+        next.state = 'processing';
         next.due = now + 60_000;
-        return { result: { next, telegramId: state.people[next.recipient]?.telegramId } };
+        const person = state.people[next.recipient];
+        const allowed = !person?.blocked && !(next.tournamentId && state.tournaments[next.tournamentId]?.test)
+          && (next.key?.startsWith('draft_turn:') && !next.tournamentId || !next.kind || person?.notifications?.[next.kind] !== false);
+        return { result: { next, telegramId: allowed ? person?.telegramId : undefined } };
       });
       if (!result) return;
       const { next, telegramId } = result;
       const link = new URL(origin.href);
-      link.searchParams.set('lobby', next.lobbyId);
+      if (next.lobbyId) link.searchParams.set('lobby', next.lobbyId);
       const delivery = telegramId ? await sendTelegram(token, telegramId, next.text, link.href).catch(() => ({ ok: false, retry: true, delay: 0 }))
         : { ok: false, retry: false, delay: 0 };
       await store.write(state => {
         const item = state.outbox.find(item => item.id === next.id);
         if (item?.attempts === next.attempts) {
-          if (!delivery.retry || item.attempts >= 6) {
-            if (!delivery.ok) console.warn('Telegram notification was not delivered', item.id);
-            state.outbox = state.outbox.filter(item => item.id !== next.id);
-          } else item.due = Date.now() + Math.max(delivery.delay, 5000 * 2 ** item.attempts);
+          state.deliveries?.push({ id: item.id, attempts: item.attempts, ok: delivery.ok,
+            messageId: 'messageId' in delivery && typeof delivery.messageId === 'number' ? delivery.messageId : undefined });
+          if (delivery.ok || !delivery.retry || item.attempts >= 6) item.state = delivery.ok ? 'sent' : 'failed';
+          else {
+            item.state = 'pending';
+            item.due = Date.now() + Math.max(delivery.delay, 5000 * 2 ** item.attempts);
+          }
         }
         return { result: true };
       });

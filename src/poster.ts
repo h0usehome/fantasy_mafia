@@ -26,14 +26,14 @@ export async function createPoster(view: LobbyView, userId: string) {
     context.drawImage(cover, 0, 0, 1080, 270);
     context.globalAlpha = 1;
   }
-  context.fillStyle = '#c4afff';
+  context.fillStyle = '#ff9aa4';
   context.font = 'bold 28px system-ui';
   context.fillText('MAFIA / FANTASY', 52, 62);
   context.fillStyle = '#f7f4ff';
   context.font = 'bold 54px system-ui';
   context.fillText(tournament.name, 52, 142, 970);
   context.font = '28px system-ui';
-  context.fillText((person?.name ?? 'Команда') + '  /  ' + lobby.name + (score ? '  /  ' + score.total + ' баллов' : ''), 52, 208, 970);
+  context.fillText((person?.name ?? 'Команда') + '  /  ' + lobby.name + (score && view.publishedGames ? '  /  ' + score.place + ' место  /  ' + score.total + ' баллов' : ''), 52, 208, 970);
   const width = Math.floor((980 - (columns - 1) * 16) / columns);
   const roster = team.map(pick => players.find(player => player.slot === pick.itemId)!);
   const photos = await Promise.all(roster.map(player => loadImage(player.image)));
@@ -51,7 +51,7 @@ export async function createPoster(view: LobbyView, userId: string) {
     context.fillStyle = '#f7f4ff';
     context.font = 'bold 32px system-ui';
     context.fillText(player.nickname, x + 16, y + 308, width - 32);
-    context.fillStyle = '#cebfff';
+    context.fillStyle = '#ffd4da';
     context.font = '20px system-ui';
     const names = (lobby.assignments[userId]?.[player.slot] ?? []).map(id => abilities.find(item => item.id === id)?.name).filter(Boolean);
     names.forEach((name, j) => context.fillText(name!, x + 16, y + 343 + j * 26, width - 32));

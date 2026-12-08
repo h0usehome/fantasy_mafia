@@ -1,45 +1,89 @@
 import { randomInt, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { isDeepStrictEqual } from 'node:util';
-import { abilitySequence, calculateStandings, formats, playerSequence, resolveRoster } from '../src/model.ts';
-import type { Admin, Home, Lobby, LobbyView, Person, Tournament, TournamentSummary } from '../src/model.ts';
-import { checkPassword, newLobby } from './state.ts';
+import { abilitySequence, calculateStandings, defaultNotifications, formats, playerSequence, resolveRoster, roleLabels } from '../src/model.ts';
+import type { Admin, Home, Lobby, LobbyView, Person, Tournament, TournamentSummary, NotificationType, SkillSet, Result } from '../src/model.ts';
+import { checkPassword, newLobby, passwordHash } from './state.ts';
+import { stableId } from './relational-write.ts';
 import type { State } from './state.ts';
 
 const id = z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/).refine(value => !['constructor', 'prototype'].includes(value));
 const label = z.string().trim().min(1).max(100);
 const note = z.string().trim().max(1200);
 const image = z.string().max(500).refine(value => !value || /^\/(uploads|media)\/[a-z0-9.-]+$/i.test(value));
-const points = z.number().min(-1000).max(1000);
+const points = z.number().min(-1000).max(1000).refine(value => Number(value.toFixed(4)) === value);
+const datePoints = points.refine(value => value >= 0);
 const unique = (items: string[]) => new Set(items).size === items.length;
+const effect = z.object({
+  type: z.enum(['fixed_bonus', 'positive_metric_multiplier']),
+  amount: datePoints.refine(value => value <= 100).optional(),
+  metric: z.enum(['base_points', 'judge_points', 'lh_points', 'ci_points']).optional(),
+  roles: z.array(z.enum(['civilian', 'mafia', 'sheriff', 'don'])).max(4).optional(),
+  win: z.boolean().optional(), pu: z.boolean().optional(), guess: z.enum(['win', 'loss']).optional(),
+  minJudge: points.optional(), testOnly: z.boolean().optional(),
+}).refine(item => item.amount !== undefined && (item.type === 'fixed_bonus' || item.metric !== undefined));
 const ability = z.object({ id, name: label, image, description: note,
   condition: z.enum(['any', 'win', 'loss', 'role', 'event']), key: z.string().max(100),
-  bonus: z.number().min(0).max(100), multiplier: z.number().min(1).max(10), limit: z.int().min(0).max(100) });
-const player = z.object({ id: id.optional(), nickname: label, image, note });
+  bonus: z.number().min(0).max(100), multiplier: z.number().min(1).max(10), limit: z.int().min(0).max(100), effect: effect.optional() });
+const player = z.object({ id: id.optional(), nickname: label, image, note, active: z.boolean().optional() });
 const entry = z.object({ playerId: id, nickname: z.string().max(100).optional(), image: image.optional(), note: note.optional() });
 const configuration = z.object({ id: id.optional(), name: label, cover: image, description: note, start: z.iso.date(), end: z.iso.date(),
   games: z.int().min(1).max(100), size: z.int().refine(value => formats.some(format => format === value)),
   roster: z.array(entry).max(30), abilities: z.array(ability).max(200), abilityCount: z.int().min(0).max(4),
   roles: z.array(label).min(1).max(20).refine(unique), events: z.array(label).max(20).refine(unique),
-  status: z.enum(['upcoming', 'active', 'completed']) });
+  status: z.enum(['upcoming', 'active', 'completed']), draft: z.boolean().optional(), test: z.boolean().optional(),
+  skillSetIds: z.array(id).max(30).optional() });
 const gameResult = z.object({ game: z.int().min(1).max(100), playerId: id, role: label, base: points, judge: points,
-  outcome: z.enum(['win', 'loss']), events: z.record(label, z.int().min(0).max(30)) });
+  outcome: z.enum(['win', 'loss']).nullable(), events: z.record(label, z.int().min(0).max(30)),
+  table: z.int().min(1).max(30).optional(), additional: points.optional(), penalty: datePoints.optional(),
+  lh: points.optional(), ci: points.optional(), pu: z.boolean().optional(), guess: z.enum(['win', 'loss']).nullable().optional(),
+  disciplinary: z.array(z.union([z.string().max(500), z.record(z.string().max(80), z.union([z.string().max(500), z.number(), z.boolean(), z.null()]))])).max(30).optional(),
+});
+const notifications = z.strictObject({
+  new_tournament: z.boolean(), draft_turn: z.boolean(), standings_update: z.boolean(), final_results: z.boolean(),
+});
+const lobbyOptions = {
+  teamSize: z.int().min(1).max(15).optional(), abilityCount: z.union([z.literal(1), z.literal(2)]).optional(),
+  allowSpectators: z.boolean().optional(), skillSetId: id.optional(),
+};
 const room = { lobbyId: id };
+const previewSchema = z.object({ tournamentId: id, games: z.array(z.int().min(1).max(100)).min(1).max(100),
+  rows: z.array(gameResult).max(300) });
+export function previewResults(state: State, me: Person, value: unknown) {
+  const { tournamentId, games, rows } = previewSchema.parse(value);
+  const tournament = getTournament(state, tournamentId);
+  requireGame(visibleTournament(state, tournament, me) && canManage(state, me, tournamentId), 'Требуются права администратора', 403);
+  if (rows.length) execute(state, me, { type: 'saveResults', tournamentId, rows });
+  const included = [...new Set([...(state.published[tournamentId] ?? []).map(row => row.game), ...games])];
+  const results = (state.results[tournamentId] ?? []).filter(row => included.includes(row.game));
+  return Object.values(state.lobbies).filter(room => room.tournamentId === tournamentId && room.confirmed.length && room.confirmed.length === room.members.length)
+    .map(room => ({ lobby: room.name, teams: calculateStandings(tournament, room, results, state.adjustments)
+      .map(({ place, userId, total }) => ({ place, name: state.people[userId].name, total })) }));
+}
 const commandSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('join'), ...room, password: z.string().max(100) }),
-  z.object({ type: z.literal('pick'), ...room, itemId: id, expectedTurn: z.int().min(0), phase: z.enum(['draft', 'abilities']), requestId: z.uuid() }),
-  z.object({ type: z.literal('assign'), ...room, assignments: z.record(id, z.array(id).max(4)), confirm: z.boolean().optional() }),
-  z.object({ type: z.literal('confirm'), ...room }),
+  z.object({ type: z.literal('pick'), ...room, itemId: id, expectedTurn: z.int().min(0), phase: z.enum(['draft', 'abilities']), requestId: z.uuid(), actingUserId: id.optional() }),
+  z.object({ type: z.literal('assign'), ...room, assignments: z.record(id, z.array(id).max(4)), confirm: z.boolean().optional(), actingUserId: id.optional() }),
+  z.object({ type: z.literal('confirm'), ...room, actingUserId: id.optional() }),
   z.object({ type: z.literal('savePlayer'), player }),
   z.object({ type: z.literal('saveAbility'), ability: ability.omit({ id: true }).extend({ id: id.optional() }) }),
   z.object({ type: z.literal('saveTournament'), tournament: configuration }),
   z.object({ type: z.literal('createLobby'), tournamentId: id, name: label, password: z.string().min(4).max(100),
-    capacity: z.int().min(2).max(30), mode: z.enum(['free', 'exclusive']) }),
+    capacity: z.int().min(2).max(30), mode: z.enum(['free', 'exclusive']), ...lobbyOptions }),
+  z.object({ type: z.literal('configureLobby'), ...room, password: z.string().min(4).max(100).optional(), name: label.optional(),
+    capacity: z.int().min(2).max(30).optional(), ...lobbyOptions }),
+  z.object({ type: z.literal('preferences'), notifications }),
+  z.object({ type: z.literal('testNotice') }),
+  z.object({ type: z.literal('testLobby'), ...room, action: z.enum(['fill', 'auto', 'reset']) }),
+  z.object({ type: z.literal('saveSkillSet'), name: label, description: note,
+    items: z.array(z.object({ abilityId: id, copies: z.int().min(1).max(60) })).min(1).max(100) }),
+  z.object({ type: z.literal('assignAdmins'), tournamentId: id, users: z.array(id).max(30) }),
+  z.object({ type: z.literal('saveScoringRule'), tournamentId: id, name: label, win: points, loss: points }),
   z.object({ type: z.literal('member'), ...room, remove: id.optional(), add: id.optional() }),
   z.object({ type: z.literal('control'), ...room,
     action: z.enum(['start', 'pause', 'resume', 'undo', 'reopen', 'begin', 'complete']) }),
   z.object({ type: z.literal('saveResults'), tournamentId: id, rows: z.array(gameResult).min(1).max(300) }),
-  z.object({ type: z.literal('publish'), tournamentId: id, games: z.array(z.int().min(1)).min(1).max(100) }),
+  z.object({ type: z.literal('publish'), tournamentId: id, games: z.array(z.int().min(1)).min(1).max(100), final: z.boolean().optional() }),
   z.object({ type: z.literal('adjust'), ...room, userId: id, points, reason: label }),
   z.object({ type: z.literal('replace'), tournamentId: id, outgoing: id, incoming: id }),
 ]);
@@ -68,44 +112,82 @@ function summary(tournament: Tournament): TournamentSummary {
   const { roster, abilities, roles, events, ...publicFields } = tournament;
   return publicFields;
 }
-function publicPerson(person: Person) {
-  const { telegramId, admin, ...fields } = person;
-  return fields;
+function publicPerson(person: Person): Person {
+  return { id: person.id, name: person.name, avatar: person.avatar, test: person.test || undefined };
+}
+function globalAdmin(state: State, me: Person) {
+  return state.relational ? Boolean(me.role) : Boolean(me.admin);
+}
+function canManage(state: State, me: Person, tournamentId: string) {
+  return globalAdmin(state, me) || Boolean(me.manages?.includes(tournamentId));
+}
+function visibleTournament(state: State, tournament: Tournament, me: Person) {
+  if (tournament.test && me.role !== 'owner') return false;
+  return !tournament.draft || canManage(state, me, tournament.id);
+}
+function canSpectate(lobby: Lobby) {
+  return lobby.allowSpectators && ['playing', 'completed'].includes(lobby.stage);
 }
 export function viewLobby(state: State, lobbyId: string, me: Person): LobbyView {
   const original = getLobby(state, lobbyId);
-  requireGame(me.admin || original.members.includes(me.id), 'Доступ к лобби закрыт', 403);
-  const { passwordHash: hash, ...lobby } = original;
-  const tournament = getTournament(state, lobby.tournamentId);
+  const tournament = getTournament(state, original.tournamentId);
+  const manager = canManage(state, me, tournament.id);
+  const spectator = !manager && !original.members.includes(me.id);
+  requireGame(visibleTournament(state, tournament, me) && (!spectator || canSpectate(original)), 'Доступ к лобби закрыт', 403);
+  const { passwordHash: hash, inviteActive, inviteExpires, ...lobby } = original;
   const visible = lobby.stage !== 'recruiting' && lobby.stage !== 'draft';
-  if (lobby.mode === 'free' && !lobby.revealed && !me.admin) {
+  if (lobby.mode === 'free' && !lobby.revealed && !manager) {
     lobby.assignments = lobby.assignments[me.id] ? { [me.id]: lobby.assignments[me.id] } : {};
   }
-  const results = ['playing', 'completed'].includes(lobby.stage) ? state.published[tournament.id] ?? [] : [];
-  return { lobby, tournament: summary(tournament), players: resolveRoster(tournament, state.players),
-    abilities: visible || me.admin ? tournament.abilities : [],
-    people: lobby.members.map(userId => publicPerson(state.people[userId])),
-    standings: calculateStandings(tournament, lobby, results, visible ? state.adjustments : []),
-    publishedGames: new Set(results.map(result => result.game)).size };
+  const active = ['playing', 'completed'].includes(lobby.stage);
+  const publication = active ? state.publications?.findLast(item => item.tournamentId === tournament.id
+    && item.standings[lobby.id] && (!lobby.resetAt || Date.parse(item.time) > Date.parse(lobby.resetAt))) : undefined;
+  const results = active ? publication?.results ?? (state.relational ? [] : state.published[tournament.id] ?? []) : [];
+  const standings = publication?.standings[lobby.id] ?? calculateStandings(tournament, lobby, results, visible && !state.relational ? state.adjustments : []);
+  const abilities = visible || manager ? (lobby.slots ?? tournament.abilities) : [];
+  const people = lobby.members.map(userId => publicPerson(state.people[userId]));
+  if (!visible && !manager) delete lobby.slots;
+  if (spectator) {
+    lobby.paused = false;
+    lobby.turn = 0;
+    lobby.abilityOrder = [];
+    lobby.abilityPicks = [];
+    lobby.playerOrder = [];
+    lobby.picks = lobby.picks.map(pick => ({ ...pick, requestId: '', time: '', turn: 0 }));
+  }
+  return { lobby, tournament: summary(tournament), players: resolveRoster(tournament, state.players), abilities, people, spectator,
+    standings, publication: publication?.version, publishedGames: new Set(results.map(result => result.game)).size };
 }
 export function homeView(state: State, me: Person, demo: boolean): Home {
-  const lobbies = Object.values(state.lobbies);
-  return { me: { ...publicPerson(me), admin: me.admin }, demo,
+  const tournaments = Object.values(state.tournaments).filter(tournament => visibleTournament(state, tournament, me));
+  const visible = new Set(tournaments.map(item => item.id));
+  const lobbies = Object.values(state.lobbies).filter(lobby => visible.has(lobby.tournamentId));
+  return { me: { ...publicPerson(me), admin: me.admin, role: me.role, manages: me.manages, username: me.username, notifications: me.notifications }, demo,
     people: demo ? Object.values(state.people).map(person => ({ ...publicPerson(person), admin: person.admin })) : [],
-    tournaments: Object.values(state.tournaments).map(summary),
-    lobbies: lobbies.map(({ id, tournamentId, name, capacity, mode, stage, members }) => ({
+    tournaments: tournaments.map(summary),
+    lobbies: lobbies.map(({ id, tournamentId, name, capacity, mode, stage, members, allowSpectators }) => ({
       id, tournamentId, name, capacity, mode, stage, count: members.length, joined: members.includes(me.id),
+      spectator: Boolean(allowSpectators && ['playing', 'completed'].includes(stage)),
     })),
     rooms: lobbies.filter(lobby => lobby.members.includes(me.id)).map(lobby => viewLobby(state, lobby.id, me)) };
 }
 export function adminView(state: State, me: Person): Admin {
   requireGame(me.admin, 'Требуются права администратора', 403);
-  return { tournaments: Object.values(state.tournaments), players: Object.values(state.players), abilities: Object.values(state.abilities),
-    people: Object.values(state.people).map(person => ({ ...publicPerson(person), admin: person.admin })),
-    membershipCounts: Object.fromEntries(Object.values(state.people).map(person => [
-      person.id, Object.values(state.lobbies).filter(lobby => lobby.members.includes(person.id)).length,
+  const tournaments = Object.values(state.tournaments).filter(item => visibleTournament(state, item, me) && canManage(state, me, item.id));
+  const ids = new Set(tournaments.map(item => item.id));
+  const lobbies = Object.values(state.lobbies).filter(lobby => ids.has(lobby.tournamentId));
+  const people = Object.values(state.people).filter(person => (!person.test || me.role === 'owner') && !person.blocked);
+  return { tournaments, players: Object.values(state.players), abilities: Object.values(state.abilities),
+    people: people.map(person => ({ ...publicPerson(person), admin: person.admin })),
+    membershipCounts: Object.fromEntries(people.map(person => [
+      person.id, lobbies.filter(lobby => lobby.members.includes(person.id)).length,
     ])),
-    resultDrafts: state.results, published: state.published, audit: state.audit.slice(-200).reverse() };
+    resultDrafts: Object.fromEntries(Object.entries(state.results).filter(([id]) => ids.has(id))),
+    published: Object.fromEntries(Object.entries(state.published).filter(([id]) => ids.has(id))),
+    audit: state.audit.filter(item => item.tournamentId ? ids.has(item.tournamentId) : globalAdmin(state, me)).slice(-200).reverse(),
+    relational: state.relational, skillSets: Object.values(state.skillSets ?? {}), tournamentAdmins: Object.fromEntries(
+      Object.entries(state.tournamentAdmins ?? {}).filter(([id]) => ids.has(id))),
+  };
 }
 function shuffle(items: string[]) {
   const copy = [...items];
@@ -115,18 +197,30 @@ function shuffle(items: string[]) {
   }
   return copy;
 }
-function tell(state: State, lobby: Lobby, text: string, users = lobby.members) {
+function queue(state: State, tournament: Tournament | undefined, kind: NotificationType, text: string,
+  users: string[], suffix: string, lobby?: Lobby, manual = false) {
+  if (tournament?.test && !manual) return;
   for (const recipient of users) {
-    if (state.people[recipient]?.telegramId) state.outbox.push({ id: randomUUID(), recipient, text, lobbyId: lobby.id, attempts: 0, due: Date.now() });
+    const person = state.people[recipient];
+    if (!person?.telegramId || person.blocked || (!manual && !(person.notifications ?? defaultNotifications)[kind])) continue;
+    const key = [kind, recipient, tournament?.id, lobby?.id, suffix].join(':');
+    if (state.outbox.some(notice => notice.key === key)) continue;
+    state.outbox.push({ id: randomUUID(), recipient, text, lobbyId: lobby?.id, tournamentId: tournament?.id,
+      kind, key, attempts: 0, due: Date.now() });
   }
+}
+function tell(state: State, lobby: Lobby, text: string, users = lobby.members) {
+  if (state.relational) return;
+  queue(state, state.tournaments[lobby.tournamentId], 'draft_turn', text, users, text, lobby);
 }
 function notifyTurn(state: State, lobby: Lobby, tournament: Tournament) {
   const userId = lobby.stage === 'draft' ? playerSequence(lobby, tournament.size)[lobby.picks.length]
     : lobby.stage === 'abilities' ? abilitySequence(lobby, tournament.abilityCount)[lobby.abilityPicks.length] : undefined;
-  if (userId) tell(state, lobby, lobby.stage === 'draft' ? 'Ваш ход в драфте игроков' : 'Ваш ход в драфте способностей', [userId]);
+  if (userId && !lobby.paused) queue(state, tournament, 'draft_turn',
+    lobby.stage === 'draft' ? 'Ваш ход в драфте игроков' : 'Ваш ход в драфте способностей', [userId], String(lobby.turn), lobby);
 }
 function afterPlayers(state: State, lobby: Lobby, tournament: Tournament) {
-  lobby.stage = tournament.abilityCount ? 'abilities' : 'confirmation';
+  lobby.stage = (lobby.abilityCount ?? tournament.abilityCount) ? 'abilities' : 'confirmation';
   if (lobby.stage === 'abilities') {
     if (lobby.mode === 'exclusive') lobby.abilityOrder = shuffle(lobby.members);
     tell(state, lobby, 'Начался выбор способностей');
@@ -141,7 +235,7 @@ function markReady(lobby: Lobby) {
 function confirmTeam(lobby: Lobby, tournament: Tournament, userId: string) {
   requireGame(['abilities', 'confirmation', 'waiting'].includes(lobby.stage), 'Подтверждение на этом этапе недоступно');
   const slots = lobby.picks.filter(pick => pick.userId === userId).map(pick => pick.itemId);
-  requireGame(slots.every(slot => (lobby.assignments[userId]?.[slot]?.length ?? 0) === tournament.abilityCount),
+  requireGame(slots.every(slot => (lobby.assignments[userId]?.[slot]?.length ?? 0) === (lobby.abilityCount ?? tournament.abilityCount)),
     'Заполните все ячейки способностей');
   requireGame(lobby.mode !== 'exclusive' || lobby.stage !== 'abilities', 'Дождитесь конца драфта способностей');
   if (lobby.confirmed.includes(userId)) return false;
@@ -150,21 +244,110 @@ function confirmTeam(lobby: Lobby, tournament: Tournament, userId: string) {
   markReady(lobby);
   return true;
 }
+function compareResults(a: Result, b: Result) {
+  return a.game - b.game || (a.table ?? 1) - (b.table ?? 1) || a.playerId.localeCompare(b.playerId);
+}
+function normalizedStandings(rows: ReturnType<typeof calculateStandings>) {
+  return rows.map(row => ({ ...row, players: [...row.players].sort((a, b) => a.slot.localeCompare(b.slot)) }))
+    .sort((a, b) => a.userId.localeCompare(b.userId));
+}
+function configureLobby(state: State, lobby: State['lobbies'][string], tournament: Tournament, options: {
+  name?: string; capacity?: number; teamSize?: number; abilityCount?: 1 | 2; skillSetId?: string; allowSpectators?: boolean;
+}) {
+  const capacity = options.capacity ?? lobby.capacity;
+  const teamSize = options.teamSize ?? lobby.teamSize ?? Math.floor(tournament.size / capacity);
+  const count = options.abilityCount ?? lobby.abilityCount ?? 1;
+  const setId = options.skillSetId ?? lobby.skillSetId ?? tournament.skillSetIds?.[0];
+  const set = setId ? state.skillSets?.[setId] : undefined;
+  requireGame(set?.active && tournament.skillSetIds?.includes(set.id), 'Выберите набор способностей турнира');
+  const slots = set.items.flatMap(({ abilityId, copies }) => Array.from({ length: copies }, (_, index) => {
+    const copy = index + 1;
+    return lobby.slots?.find(slot => lobby.skillSetId === set.id && slot.versionId === abilityId && slot.copy === copy)
+      ?? { ...state.abilities[abilityId], id: stableId(lobby.id, set.id, abilityId, String(copy)), copy, versionId: abilityId };
+  }));
+  requireGame(capacity >= lobby.members.length && teamSize > 0 && capacity * teamSize <= tournament.size
+    && slots.length >= capacity * teamSize * count, 'Для заданных размеров не хватает игроков или копий способностей');
+  requireGame(tournament.test || slots.every(slot => !slot.effect?.testOnly), 'Выберите набор для реального турнира');
+  Object.assign(lobby, { name: options.name ?? lobby.name, capacity, teamSize, abilityCount: count,
+    skillSetId: set.id, slots, allowSpectators: options.allowSpectators ?? lobby.allowSpectators, allowReassignment: true });
+}
+function testLobby(state: State, actor: Person, lobby: Lobby, tournament: Tournament, action: 'fill' | 'reset' | 'auto') {
+  if (action === 'fill') {
+    requireGame(lobby.stage === 'recruiting', 'Заполнить лобби можно до начала драфта');
+    for (let i = 1; lobby.members.length < lobby.capacity; i++) {
+      const id = stableId(lobby.id, 'test-member', String(i));
+      if (lobby.members.includes(id)) continue;
+      state.people[id] ??= { id, name: 'Тест-менеджер ' + i, test: true };
+      lobby.members.push(id);
+    }
+  }
+  if (action === 'reset') {
+    requireGame(lobby.members.every(id => state.people[id].test), 'Сброс доступен для лобби с тестовыми участниками');
+    Object.assign(lobby, { stage: 'recruiting', paused: false, playerOrder: [], abilityOrder: [], picks: [], abilityPicks: [],
+      assignments: {}, confirmed: [], revealed: false, turn: lobby.turn + 1, resetAt: new Date().toISOString() });
+    tournament.status = Object.values(state.lobbies).some(item => item.tournamentId === tournament.id && item.stage === 'playing') ? 'active' : 'upcoming';
+  }
+  if (action === 'auto') {
+    requireGame(!lobby.paused && ['draft', 'abilities', 'confirmation', 'waiting'].includes(lobby.stage), 'Нет доступных тестовых ходов');
+    while (lobby.stage === 'draft' || lobby.stage === 'abilities') {
+      const isPlayer = lobby.stage === 'draft';
+      const picks = isPlayer ? lobby.picks : lobby.abilityPicks;
+      const order = isPlayer ? playerSequence(lobby, tournament.size) : abilitySequence(lobby, tournament.abilityCount);
+      const userId = order[picks.length];
+      if (!state.people[userId]?.test) break;
+      const pool = isPlayer ? resolveRoster(tournament, state.players).map(player => player.slot) : (lobby.slots ?? []).map(slot => slot.id);
+      const available = pool.filter(id => !picks.some(pick => pick.itemId === id));
+      requireGame(available.length, 'Не хватает карточек для хода');
+      execute(state, actor, { type: 'pick', lobbyId: lobby.id, actingUserId: userId,
+        itemId: available[randomInt(available.length)], phase: lobby.stage, expectedTurn: lobby.turn, requestId: randomUUID() });
+    }
+    if (lobby.stage === 'confirmation') for (const userId of lobby.members) {
+      if (!state.people[userId]?.test || lobby.confirmed.includes(userId)) continue;
+      const picks = lobby.abilityPicks.filter(pick => pick.userId === userId);
+      const count = lobby.abilityCount ?? tournament.abilityCount;
+      const assignments = Object.fromEntries(lobby.picks.filter(pick => pick.userId === userId).map((pick, index) => [
+        pick.itemId, picks.slice(index * count, (index + 1) * count).map(skill => skill.itemId),
+      ]));
+      execute(state, actor, { type: 'assign', lobbyId: lobby.id, actingUserId: userId, assignments, confirm: true });
+    }
+  }
+}
 type Effect = { users: string[]; error?: GameError; id?: string; replayed?: boolean };
 const noChange = { users: [] };
 const catalogUsers = (state: State) => Object.keys(state.people);
 function roomUsers(state: State, lobby: Lobby) {
-  return [...new Set([...lobby.members, ...Object.values(state.people).filter(person => person.admin).map(person => person.id)])];
+  return [...new Set([...lobby.members, ...Object.values(state.people).filter(person => canManage(state, person, lobby.tournamentId) || canSpectate(lobby)).map(person => person.id)])];
 }
 
 export function execute(state: State, user: Person, command: Command): Effect {
   const { type } = command;
+  const actor = user;
+  requireGame(!actor.blocked && !actor.test, 'Доступ закрыт', 403);
   const ordinary = type === 'join' || type === 'pick' || type === 'assign' || type === 'confirm';
-  requireGame(ordinary || user.admin, 'Требуются права администратора', 403);
   const lobby = 'lobbyId' in command ? getLobby(state, command.lobbyId) : undefined;
+  const scope = lobby?.tournamentId ?? ('tournamentId' in command ? command.tournamentId : type === 'saveTournament' ? command.tournament.id : undefined);
+  const context = scope ? getTournament(state, scope) : undefined;
+  if (context) requireGame(visibleTournament(state, context, actor), 'Турнир недоступен', 403);
+  if (type === 'preferences') {
+    actor.notifications = command.notifications;
+    return { users: [actor.id] };
+  }
+  if (type === 'testNotice') {
+    requireGame(actor.role === 'owner', 'Доступно только владельцу', 403);
+    queue(state, undefined, 'draft_turn', 'Проверка уведомлений MafiaFantasy', [actor.id], randomUUID(), undefined, true);
+    return noChange;
+  }
+  requireGame(ordinary || (scope ? canManage(state, actor, scope) : globalAdmin(state, actor)), 'Требуются права администратора', 403);
+  if ('actingUserId' in command && command.actingUserId) {
+    const acting = state.people[command.actingUserId];
+    requireGame(actor.role === 'owner' && context?.test && acting?.test && lobby?.members.includes(acting.id),
+      'Тестовый участник недоступен', 403);
+    user = acting;
+  }
   if (type === 'join' && lobby) {
     if (lobby.members.includes(user.id)) return noChange;
-    requireGame(lobby.stage === 'recruiting' && lobby.members.length < lobby.capacity, 'Набор в это лобби закрыт');
+    requireGame(lobby.stage === 'recruiting' && lobby.members.length < lobby.capacity
+      && (!state.relational || (lobby.inviteActive && (!lobby.inviteExpires || Date.parse(lobby.inviteExpires) > Date.now()))), 'Набор в это лобби закрыт');
     const key = user.id + '/' + lobby.id;
     const now = Date.now();
     const attempts = (state.attempts[key] ?? []).filter(time => now - time < 15 * 60_000);
@@ -179,6 +362,8 @@ export function execute(state: State, user: Person, command: Command): Effect {
   }
 
   if (lobby && ordinary) {
+    if (user.id !== actor.id) state.audit.push({ time: new Date().toISOString(), actor: actor.name, actorId: actor.id, tournamentId: scope,
+      lobbyId: lobby.id, action: 'test:' + type, detail: user.name });
     requireGame(lobby.members.includes(user.id), 'Доступ к лобби закрыт', 403);
     const tournament = getTournament(state, lobby.tournamentId);
     if (type === 'pick') {
@@ -194,7 +379,7 @@ export function execute(state: State, user: Person, command: Command): Effect {
       const sequence = command.phase === 'draft' ? playerSequence(lobby, tournament.size) : abilitySequence(lobby, tournament.abilityCount);
       requireGame(sequence[picks.length] === user.id, 'Сейчас ход другого участника', 403);
       const pool = command.phase === 'draft' ? resolveRoster(tournament, state.players).map(player => player.slot)
-        : tournament.abilities.map(item => item.id);
+        : (lobby.slots ?? tournament.abilities).map(item => item.id);
       requireGame(pool.includes(command.itemId) && picks.every(pick => pick.itemId !== command.itemId), 'Эта карточка уже недоступна');
       picks.push({ itemId: command.itemId, userId: user.id, requestId: command.requestId,
         turn: lobby.turn, time: new Date().toISOString() });
@@ -210,11 +395,12 @@ export function execute(state: State, user: Person, command: Command): Effect {
     if (type === 'assign') {
       requireGame(['abilities', 'confirmation', 'waiting'].includes(lobby.stage), 'Состав заблокирован');
       requireGame(lobby.mode === 'free' || lobby.stage !== 'abilities', 'Дождитесь конца драфта способностей');
+      requireGame(lobby.allowReassignment !== false || !lobby.confirmed.includes(user.id), 'Распределение уже подтверждено');
       const slots = lobby.picks.filter(pick => pick.userId === user.id).map(pick => pick.itemId);
       const selected = Object.values(command.assignments).flat();
       const allowed = lobby.mode === 'free' ? tournament.abilities.map(item => item.id)
         : lobby.abilityPicks.filter(pick => pick.userId === user.id).map(pick => pick.itemId);
-      requireGame(Object.entries(command.assignments).every(([slot, items]) => slots.includes(slot) && items.length <= tournament.abilityCount)
+      requireGame(Object.entries(command.assignments).every(([slot, items]) => slots.includes(slot) && items.length <= (lobby.abilityCount ?? tournament.abilityCount))
         && unique(selected) && selected.every(item => allowed.includes(item)), 'Проверьте доступные способности и повторы');
       lobby.assignments[user.id] = command.assignments;
       const previousStage = lobby.stage;
@@ -248,37 +434,58 @@ export function execute(state: State, user: Person, command: Command): Effect {
     detail = command.player.nickname;
   }
   if (type === 'saveAbility') {
+    const previous = command.ability.id ? state.abilities[command.ability.id] : undefined;
     const abilityId = command.ability.id ?? randomUUID();
     requireGame(!command.ability.id || Object.hasOwn(state.abilities, abilityId), 'Способность не найдена', 404);
     requireGame(!['event', 'role'].includes(command.ability.condition) || command.ability.key.trim(), 'Укажите роль или событие');
-    state.abilities[abilityId] = { ...command.ability, id: abilityId };
-    changedId = abilityId;
+    if (state.relational) {
+      requireGame(command.ability.effect?.amount !== undefined, 'Укажите эффект и коэффициент способности');
+      const skillId = previous?.skillId ?? randomUUID();
+      const version = 1 + Math.max(0, ...Object.values(state.abilities).filter(item => item.skillId === skillId).map(item => item.version ?? 0));
+      changedId = randomUUID();
+      state.abilities[changedId] = { ...command.ability, id: changedId, skillId, version } as typeof state.abilities[string];
+    } else {
+      state.abilities[abilityId] = { ...command.ability, id: abilityId } as typeof state.abilities[string];
+      changedId = abilityId;
+    }
     audience = catalogUsers(state).filter(id => state.people[id].admin);
     detail = command.ability.name;
   }
   if (type === 'saveTournament') {
     const input = command.tournament;
     const previous = input.id ? getTournament(state, input.id) : undefined;
+    if (state.relational) {
+      requireGame(input.status === (previous?.status ?? 'upcoming'), 'Запускайте и завершайте турнир через лобби');
+      requireGame(!input.test || actor.role === 'owner', 'Тестовый режим доступен только владельцу', 403);
+      requireGame(!previous || previous.test === Boolean(input.test), 'Тестовый режим задаётся при создании');
+      requireGame(unique(input.skillSetIds ?? []) && (input.skillSetIds ?? []).every(id => state.skillSets?.[id]?.active), 'Выберите существующие наборы');
+    }
     const stillRecruiting = Object.values(state.lobbies).filter(item => item.tournamentId === input.id).every(item => item.stage === 'recruiting');
     requireGame(input.start <= input.end, 'Дата окончания должна быть позже даты начала');
     const ids = input.roster.map(entry => entry.playerId);
-    requireGame(input.roster.length === input.size && unique(ids) && ids.every(id => Object.hasOwn(state.players, id)), 'Заполните весь пул уникальными игроками');
-    requireGame(unique(input.abilities.map(item => item.id)) && input.abilities.every(item => Object.hasOwn(state.abilities, item.id)), 'Проверьте выбранные способности');
-    requireGame(input.abilityCount <= input.abilities.length && input.abilities.every(item =>
-      item.condition === 'role' ? input.roles.includes(item.key) : item.condition !== 'event' || input.events.includes(item.key)),
+    requireGame(input.roster.length === input.size && unique(ids) && ids.every(id => state.players[id] && (state.players[id].active !== false || previous?.roster.some(item => item.playerId === id))), 'Заполните весь пул уникальными игроками');
+    requireGame(state.relational || (unique(input.abilities.map(item => item.id)) && input.abilities.every(item => Object.hasOwn(state.abilities, item.id))), 'Проверьте выбранные способности');
+    requireGame(state.relational || (input.abilityCount <= input.abilities.length && input.abilities.every(item =>
+      item.condition === 'role' ? input.roles.includes(item.key) : item.condition !== 'event' || input.events.includes(item.key))),
     'Проверьте количество способностей, игровые роли и события');
     const tournamentId = input.id ?? randomUUID();
     if (previous && (!stillRecruiting || (state.results[tournamentId]?.length ?? 0) > 0)) {
       const { roster, abilities, games, size, abilityCount, roles, events } = input;
       const oldRoster = previous.roster.map(({ scoreIds, ...entry }) => entry);
-      requireGame(isDeepStrictEqual([roster, abilities, games, size, abilityCount, roles, events],
+      requireGame(state.relational ? games >= previous.games && size === previous.size && ids.every((id, i) => id === oldRoster[i].playerId)
+        : isDeepStrictEqual([roster, abilities, games, size, abilityCount, roles, events],
         [oldRoster, previous.abilities, previous.games, previous.size, previous.abilityCount, previous.roles, previous.events]),
       'После старта драфта или ввода результатов конфигурация фиксируется. Для замены используйте раздел «Результаты»');
     }
     requireGame(Object.values(state.lobbies).every(item => item.tournamentId !== tournamentId || item.capacity <= input.size),
       'Пул игроков меньше вместимости одного из лобби');
-    state.tournaments[tournamentId] = { ...input, id: tournamentId, roster: previous?.roster.some(entry => entry.scoreIds)
-      ? previous.roster : input.roster };
+    const ruleId = previous?.scoringRuleId ?? (state.relational ? stableId(tournamentId, 'scoring') : undefined);
+    state.tournaments[tournamentId] = { ...previous, ...input, id: tournamentId, scoringRuleId: ruleId,
+      createdBy: previous?.createdBy ?? actor.id, abilities: input.abilities as Tournament['abilities'],
+      roster: input.roster.map(entry => ({ ...entry, scoreIds: previous?.roster.find(item => item.playerId === entry.playerId)?.scoreIds })),
+      skillSetIds: [...new Set([...(previous?.skillSetIds ?? []), ...(input.skillSetIds ?? [])])] };
+    if (state.relational && !input.draft && (!previous || previous.draft)) queue(state, state.tournaments[tournamentId],
+      'new_tournament', 'Открыта регистрация на турнир «' + input.name + '»', catalogUsers(state), 'registration');
     changedId = tournamentId;
     detail = input.name;
   }
@@ -286,8 +493,38 @@ export function execute(state: State, user: Person, command: Command): Effect {
     const tournament = getTournament(state, command.tournamentId);
     requireGame(tournament.status !== 'completed' && command.capacity <= tournament.size, 'Проверьте статус турнира и вместимость лобби');
     changedId = randomUUID();
-    state.lobbies[changedId] = newLobby(changedId, tournament.id, command.name, command.capacity, command.mode, command.password);
+    const created = newLobby(changedId, tournament.id, command.name, command.capacity, state.relational ? 'exclusive' : command.mode, command.password);
+    state.lobbies[changedId] = { ...created, createdBy: actor.id, inviteActive: true };
+    if (state.relational) configureLobby(state, state.lobbies[changedId], tournament, command);
     detail = command.name;
+  }
+  if (type === 'configureLobby' && lobby && context) {
+    requireGame(lobby.stage === 'recruiting', 'Настройки состава доступны до драфта');
+    configureLobby(state, lobby, context, command);
+    if (command.password) { lobby.passwordHash = passwordHash(command.password); lobby.inviteActive = true; lobby.inviteExpires = undefined; }
+  }
+  if (type === 'saveScoringRule' && context) {
+    requireGame(state.relational, 'Версии правил доступны в режиме Telegram');
+    if (isDeepStrictEqual(context.scoringDefaults, { name: command.name, win: command.win, loss: command.loss })) return noChange;
+    context.scoringRuleId = randomUUID();
+    context.scoringDefaults = { name: command.name, win: command.win, loss: command.loss };
+    detail = context.name + ' / ' + command.name;
+  }
+  if (type === 'assignAdmins' && context) {
+    requireGame(globalAdmin(state, actor), 'Назначение доступно глобальному администратору', 403);
+    requireGame(unique(command.users) && command.users.every(id => state.people[id] && !state.people[id].test && !state.people[id].blocked), 'Укажите действующих участников');
+    (state.tournamentAdmins ??= {})[context.id] = command.users;
+  }
+  if (type === 'saveSkillSet') {
+    requireGame(unique(command.items.map(item => item.abilityId)) && command.items.every(item => state.abilities[item.abilityId]), 'Проверьте версии и количество копий');
+    changedId = randomUUID();
+    (state.skillSets ??= {})[changedId] = { id: changedId, name: command.name, description: command.description, active: true,
+      version: 1 + Math.max(0, ...Object.values(state.skillSets ?? {}).filter(set => set.name === command.name).map(set => set.version)), items: command.items } satisfies SkillSet;
+    detail = command.name;
+  }
+  if (type === 'testLobby' && lobby && context) {
+    requireGame(state.relational && actor.role === 'owner' && context.test, 'Тестовый режим доступен только владельцу', 403);
+    testLobby(state, actor, lobby, context, command.action);
   }
   if (type === 'member' && lobby) {
     requireGame(lobby.stage === 'recruiting', 'Изменять участников можно до драфта');
@@ -295,7 +532,7 @@ export function execute(state: State, user: Person, command: Command): Effect {
     requireGame(!command.remove || lobby.members.includes(command.remove), 'Участник уже исключён');
     const next = lobby.members.filter(id => id !== command.remove);
     if (command.add) {
-      requireGame(Object.hasOwn(state.people, command.add) && !next.includes(command.add) && next.length < lobby.capacity, 'Участника нельзя добавить');
+      requireGame(state.people[command.add] && !state.people[command.add].blocked && (!state.people[command.add].test || context?.test) && !next.includes(command.add) && next.length < lobby.capacity, 'Участника нельзя добавить');
       next.push(command.add);
     }
     lobby.members = next;
@@ -307,9 +544,11 @@ export function execute(state: State, user: Person, command: Command): Effect {
     const wasStage = lobby.stage;
     if (action === 'start') {
       requireGame(lobby.stage === 'recruiting' && lobby.members.length >= 2, 'Для старта нужны минимум два участника');
-      const teamSize = Math.floor(tournament.size / lobby.members.length);
-      const slots = teamSize * tournament.abilityCount;
-      requireGame(teamSize > 0 && tournament.abilities.length >= slots * (lobby.mode === 'exclusive' ? lobby.members.length : 1),
+      requireGame(!tournament.draft || tournament.test, 'Сначала откройте регистрацию');
+      const teamSize = lobby.teamSize ?? Math.floor(tournament.size / lobby.members.length);
+      const slots = teamSize * (lobby.abilityCount ?? tournament.abilityCount);
+      requireGame(teamSize > 0 && teamSize * lobby.members.length <= tournament.size
+        && (lobby.slots ?? tournament.abilities).length >= slots * (lobby.mode === 'exclusive' ? lobby.members.length : 1),
         'Увеличьте пул способностей или измените количество способностей в составе');
       lobby.playerOrder = shuffle(lobby.members);
       lobby.stage = 'draft';
@@ -353,8 +592,10 @@ export function execute(state: State, user: Person, command: Command): Effect {
       requireGame(tournament.status !== 'completed', 'Турнир уже завершён');
       lobby.stage = 'playing';
       tournament.status = 'active';
+      if (tournament.test) tournament.draft = false;
     }
     if (action === 'complete') {
+      requireGame(!state.relational, 'Для завершения опубликуйте итоговые результаты');
       requireGame(lobby.stage === 'playing', 'Сначала запустите турнир');
       lobby.stage = 'completed';
       tell(state, lobby, 'Турнир завершён. Итоги доступны в приложении');
@@ -365,13 +606,22 @@ export function execute(state: State, user: Person, command: Command): Effect {
   if (type === 'saveResults') {
     const tournament = getTournament(state, command.tournamentId);
     const slots = new Map(tournament.roster.flatMap(entry => (entry.scoreIds ?? [entry.playerId]).map(playerId => [playerId, entry.scoreIds?.[0] ?? entry.playerId])));
-    const rows = new Map((state.results[tournament.id] ?? []).map(row => [row.game + '/' + slots.get(row.playerId), row]));
-    const keys = command.rows.map(row => row.game + '/' + slots.get(row.playerId));
+    const lookup = (row: Result) => [row.game, row.table ?? 1, state.relational ? row.playerId : slots.get(row.playerId)].join('/');
+    const rows = new Map((state.results[tournament.id] ?? []).map(row => [lookup(row), row]));
+    const keys = command.rows.map(lookup);
     requireGame(unique(keys) && command.rows.every(row => slots.has(row.playerId) && row.game <= tournament.games
       && tournament.roles.includes(row.role) && Object.keys(row.events).every(event => tournament.events.includes(event))),
     'Проверьте игровые номера, игроков, роли, события и дубли');
-    const previous = keys.map(key => rows.get(key)).filter(Boolean);
-    command.rows.forEach((row, i) => rows.set(keys[i], row));
+    const previous = keys.map(key => rows.get(key) ?? null);
+    if (state.relational) {
+      const masks = [...rows.entries()].filter(([key]) => !keys.includes(key)).map(([, row]) => row);
+      const roundPlayers = [...masks, ...command.rows].map(row => row.game + '/' + slots.get(row.playerId));
+      requireGame(unique(roundPlayers), 'У игрока уже есть результат этой партии за другим столом');
+    }
+    command.rows.forEach((row, i) => {
+      const old = previous[i];
+      rows.set(keys[i], { ...old, ...row, additional: row.additional ?? (state.relational ? Number((row.judge + (row.lh ?? 0) + (row.ci ?? 0)).toFixed(4)) : undefined) });
+    });
     state.results[tournament.id] = [...rows.values()];
     detail = tournament.name + ' / игр: ' + [...new Set(command.rows.map(row => row.game))].join(', ') +
       ' / изменения: ' + JSON.stringify({ before: previous, after: command.rows });
@@ -381,17 +631,55 @@ export function execute(state: State, user: Person, command: Command): Effect {
     const tournament = getTournament(state, command.tournamentId);
     const drafts = state.results[tournament.id] ?? [];
     requireGame(command.games.every(game => drafts.some(row => row.game === game)), 'В выбранных играх есть игры без результатов');
-    const otherGames = (state.published[tournament.id] ?? []).filter(row => !command.games.includes(row.game));
-    state.published[tournament.id] = [...otherGames, ...drafts.filter(row => command.games.includes(row.game))];
-    const affected = Object.values(state.lobbies).filter(room => room.tournamentId === tournament.id && ['playing', 'completed'].includes(room.stage));
-    for (const item of affected) tell(state, item, 'Опубликованы результаты турнира «' + tournament.name + '»');
-    audience = [...new Set([...catalogUsers(state).filter(id => state.people[id].admin), ...affected.flatMap(item => item.members)])];
+    const playing = Object.values(state.lobbies).filter(room => room.tournamentId === tournament.id && ['playing', 'completed'].includes(room.stage));
+    const replaying = tournament.test && playing.some(room => room.stage === 'playing' && room.resetAt);
+    const affected = replaying ? playing.filter(room => room.stage === 'playing') : playing;
+    const last = state.publications?.findLast(item => item.tournamentId === tournament.id);
+    const inherit = !last || affected.some(room => last.standings[room.id] && (!room.resetAt || Date.parse(room.resetAt) < Date.parse(last.time)));
+    const otherGames = (inherit ? state.published[tournament.id] ?? [] : []).filter(row => !command.games.includes(row.game));
+    const results = [...otherGames, ...drafts.filter(row => command.games.includes(row.game))];
+    if (state.relational) {
+      requireGame(affected.length, 'Сначала запустите хотя бы одно лобби');
+      const previous = state.publications?.findLast(item => item.tournamentId === tournament.id);
+      requireGame(!inherit || !previous?.final || command.final, 'Исправления итогов публикуются новой итоговой версией');
+      if (command.final) {
+        const games = new Set(results.map(row => row.game));
+        requireGame(games.size === tournament.games, 'Для итоговой публикации добавьте результаты всех партий');
+        requireGame(Object.values(state.lobbies).filter(room => room.tournamentId === tournament.id)
+          .every(room => ['playing', 'completed'].includes(room.stage)), 'Запустите все лобби перед итоговой публикацией');
+      }
+      const standings = Object.fromEntries(affected.map(room => [room.id,
+        calculateStandings(tournament, room, results, state.adjustments.filter(item => !room.resetAt ||
+          Date.parse(item.time ?? '') > Date.parse(room.resetAt)))]));
+      tournament.scoringRuleId ??= stableId(tournament.id, 'scoring');
+      const version = (previous?.version ?? 0) + 1;
+      const sameResults = isDeepStrictEqual([...results].sort(compareResults), [...(previous?.results ?? [])].sort(compareResults));
+      const sameStandings = previous && Object.entries(standings).every(([id, rows]) =>
+        isDeepStrictEqual(normalizedStandings(rows), normalizedStandings(previous.standings[id] ?? [])));
+      const staleAfterReset = affected.some(room => room.resetAt && previous && Date.parse(previous.time) <= Date.parse(room.resetAt));
+      if (sameResults && sameStandings && !staleAfterReset && previous?.final === Boolean(command.final)) return noChange;
+      const time = new Date().toISOString();
+      (state.publications ??= []).push({ id: randomUUID(), tournamentId: tournament.id, version, final: Boolean(command.final),
+        actorId: actor.id, time, results, standings });
+      const kind = command.final ? 'final_results' : 'standings_update';
+      for (const item of affected) {
+        if (command.final) item.stage = 'completed';
+        queue(state, tournament, kind, (command.final ? 'Опубликованы итоги турнира «' : 'Обновлена таблица турнира «') + tournament.name + '»',
+          item.members, String(version), item);
+      }
+      if (command.final) tournament.status = 'completed';
+    } else {
+      for (const item of affected) tell(state, item, 'Опубликованы результаты турнира «' + tournament.name + '»');
+    }
+    state.published[tournament.id] = results;
+    audience = [...new Set([...catalogUsers(state).filter(id => canManage(state, state.people[id], tournament.id)),
+      ...affected.flatMap(item => roomUsers(state, item))])];
     detail = tournament.name + ' / игры ' + command.games.join(', ');
   }
   if (type === 'adjust' && lobby) {
     requireGame(['playing', 'completed'].includes(lobby.stage) && lobby.members.includes(command.userId),
       'Корректировки доступны для участников после старта турнира');
-    state.adjustments.push({ id: randomUUID(), lobbyId: lobby.id, userId: command.userId, points: command.points, reason: command.reason });
+    state.adjustments.push({ id: randomUUID(), lobbyId: lobby.id, userId: command.userId, points: command.points, reason: command.reason, actorId: actor.id, time: new Date().toISOString() });
     audience = roomUsers(state, lobby);
     detail += ' / ' + state.people[command.userId].name + ' / ' + command.points + ' / ' + command.reason;
   }
@@ -405,6 +693,7 @@ export function execute(state: State, user: Person, command: Command): Effect {
     tournament.roster[index] = { playerId: command.incoming, scoreIds: [...(scoreIds ?? [playerId]), command.incoming] };
     detail = tournament.name + ' / ' + state.players[playerId].nickname + ' → ' + state.players[command.incoming].nickname;
   }
-  state.audit.push({ time: new Date().toISOString(), actor: user.name, action: type === 'control' ? command.action : type, detail });
+  state.audit.push({ time: new Date().toISOString(), actor: actor.name, actorId: actor.id, tournamentId: scope ?? (type === 'saveTournament' ? changedId : undefined),
+    lobbyId: lobby?.id ?? (type === 'createLobby' ? changedId : undefined), action: type === 'control' ? command.action : type, detail });
   return { users: audience, id: changedId };
 }

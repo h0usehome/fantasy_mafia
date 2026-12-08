@@ -1,0 +1,6 @@
+APP_URL=https://your-mini-app.example
+TELEGRAM_BOT_TOKEN=
+TELEGRAM_WEBHOOK_SECRET=
+
+# Optional public HTTPS image for /start
+WELCOME_PHOTO_URL=

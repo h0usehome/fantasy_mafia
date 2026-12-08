@@ -1,8 +1,8 @@
 import { scryptSync, randomBytes, timingSafeEqual } from 'node:crypto';
 import { playerSequence } from '../src/model.ts';
-import type { Ability, Adjustment, Audit, Lobby, Person, Player, Result, Tournament } from '../src/model.ts';
+import type { Ability, Adjustment, Audit, Lobby, Person, Player, Result, Tournament, NotificationType, Publication, SkillSet } from '../src/model.ts';
 
-export type Notice = { id: string; recipient: string; text: string; lobbyId: string; attempts: number; due: number };
+export type Notice = { id: string; recipient: string; text: string; lobbyId?: string; tournamentId?: string; kind?: NotificationType; key?: string; attempts: number; due: number; state?: 'pending' | 'processing' | 'sent' | 'failed' };
 export type State = {
   revision: number; people: Record<string, Person>; players: Record<string, Player>;
   abilities: Record<string, Ability>; tournaments: Record<string, Tournament>;
@@ -10,6 +10,11 @@ export type State = {
   results: Record<string, Result[]>; published: Record<string, Result[]>;
   adjustments: Adjustment[]; audit: Audit[]; attempts: Record<string, number[]>;
   outbox: Notice[];
+  relational?: boolean;
+  deliveries?: { id: string; attempts: number; ok: boolean; messageId?: number }[];
+  publications?: Publication[];
+  skillSets?: Record<string, SkillSet>;
+  tournamentAdmins?: Record<string, string[]>;
 };
 export function emptyState(): State {
   return { revision: 0, people: {}, players: {}, abilities: {}, tournaments: {}, lobbies: {},
@@ -20,6 +25,7 @@ export function passwordHash(password: string) {
   return salt + ':' + scryptSync(password, salt, 64).toString('hex');
 }
 export function checkPassword(password: string, hash: string) {
+  if (!/^[0-9a-f]{32}:[0-9a-f]{128}$/.test(hash)) return false;
   const [salt, encoded] = hash.split(':');
   return timingSafeEqual(scryptSync(password, salt, 64), Buffer.from(encoded, 'hex'));
 }

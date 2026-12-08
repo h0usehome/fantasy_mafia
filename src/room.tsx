@@ -4,11 +4,11 @@ import { abilitySequence, playerSequence, stages } from './model.ts';
 import type { Assignment, LobbyView, Person, TournamentPlayer } from './model.ts';
 import type { Command } from '../server/game.ts';
 import { AbilityCard, Avatar, Empty, fmt, Modal, personName, SectionTitle, shortDate } from './common.tsx';
-import { imageSrc } from './api.ts';
+import { imageSrc, shareInTelegram } from './api.ts';
 import { createPoster } from './poster.ts';
 
 type Mutate = (command: Command) => Promise<unknown>;
-type RoomTab = 'game' | 'team' | 'standings' | 'history';
+type RoomTab = 'game' | 'team' | 'standings' | 'history' | 'teams';
 
 export function Room({ view, me, mutate, online, back }: {
   view: LobbyView; me: Person; mutate: Mutate; online: boolean; back: () => void;
@@ -29,12 +29,12 @@ export function Room({ view, me, mutate, online, back }: {
         <div className={'hero-status ' + (lobby.paused ? 'paused' : '')}><span />{lobby.paused ? 'Драфт на паузе' : stages[lobby.stage]}</div>
         <h1>{tournament.name}</h1>
         <div className="arena-meta"><span><Trophy size={16} /> {lobby.name}</span><span><Users size={16} /> {lobby.members.length} из {lobby.capacity}</span>
-          <span><CalendarDays size={16} /> {shortDate(tournament.start)}{tournament.start === tournament.end ? '' : ' – ' + shortDate(tournament.end)}</span></div>
+          <span><CalendarDays size={16} /> {shortDate(tournament.start)}{tournament.start !== tournament.end && tournament.end ? ' – ' + shortDate(tournament.end) : ''}</span></div>
       </div>
     </header>
     <div className="room-tabs" aria-label="Разделы лобби">
       {(!playing ? [['game', isDraft ? 'Драфт' : isLineup ? 'Способности' : 'Лобби'], ['team', 'Моя команда'], ['standings', 'Таблица'], ['history', 'История пиков']]
-        : [['standings', 'Таблица'], ['team', 'Моя команда'], ['history', 'История пиков']]).filter(([id]) => member || id !== 'team').map(([id, title]) =>
+        : [['standings', 'Таблица'], ['teams', 'Составы'], ['team', 'Моя команда'], ...(!view.spectator ? [['history', 'История пиков']] : [])]).filter(([id]) => member || id !== 'team').map(([id, title]) =>
         <button key={id} className={panel === id ? 'selected' : ''} onClick={() => setTab(id as RoomTab)}>{title}</button>)}
     </div>
     {panel === 'game' && isDraft && <Draft key={lobby.stage} view={view} me={me} current={current} online={online} mutate={mutate} />}
@@ -45,7 +45,8 @@ export function Room({ view, me, mutate, online, back }: {
       <LobbyTeams view={view} /></section>}
     {panel === 'team' && <Team view={view} me={me} edit={isLineup ? () => setTab('game') : undefined} />}
     {panel === 'standings' && <Standings view={view} me={me} />}
-    {panel === 'history' && <History view={view} />}
+    {panel === 'history' && !view.spectator && <History view={view} />}
+    {panel === 'teams' && <LobbyTeams view={view} />}
   </>;
 }
 
@@ -166,8 +167,11 @@ function LobbyTeams({ view, current }: { view: LobbyView; current?: string }) {
       return <div className={'feed-row ' + (id === current ? 'active' : '')} key={id}>
         <Avatar person={people.find(person => person.id === id)} index={lobby.members.indexOf(id)} />
         <div><strong>{personName(people, id)}{id === current && <span className="inline-status">Выбирает</span>}</strong>
-          <small>{team.length ? team.map(player => player?.nickname).join(', ') : '—'}</small></div>
-        <span className="team-count">{team.length}/{Math.floor(tournament.size / order.length)}</span>
+          <small>{team.length ? team.map(player => {
+            const skills = (lobby.assignments[id]?.[player?.slot ?? ''] ?? []).map(slot => view.abilities.find(ability => ability.id === slot)?.name).filter(Boolean);
+            return player?.nickname + (skills.length ? ' (' + skills.join(', ') + ')' : '');
+          }).join(' · ') : '—'}</small></div>
+        <span className="team-count">{team.length}/{(lobby.teamSize ?? Math.floor(tournament.size / order.length))}</span>
       </div>;
     })}
   </div>;
@@ -183,7 +187,7 @@ function Lineup({ view, me, mutate, online }: { view: LobbyView; me: Person; mut
   const allowed = lobby.mode === 'free' ? abilities : abilities.filter(ability => lobby.abilityPicks.some(pick => pick.userId === me.id && pick.itemId === ability.id));
   const confirmed = lobby.confirmed.includes(me.id);
   const dirty = JSON.stringify(draft) !== JSON.stringify(assigned);
-  const ready = team.every(player => (draft[player.slot]?.filter(Boolean).length ?? 0) === tournament.abilityCount);
+  const ready = team.every(player => (draft[player.slot]?.filter(Boolean).length ?? 0) === (lobby.abilityCount ?? tournament.abilityCount));
   function change(slot: string, index: number, value: string) {
     setDraft(current => {
       const next = structuredClone(current);
@@ -212,9 +216,9 @@ function Lineup({ view, me, mutate, online }: { view: LobbyView; me: Person; mut
     </SectionTitle>
     <div className="lineup-grid">{team.map(player => <article className="lineup-card" key={player.slot}>
       <img src={imageSrc(player.image || '/media/arena.webp')} alt="" /><div><h3>{player.nickname}</h3>
-        {Array.from({ length: tournament.abilityCount }, (_, i) => <label key={i}>Способность {i + 1}
+        {Array.from({ length: lobby.abilityCount ?? tournament.abilityCount }, (_, i) => <label key={i}>Способность {i + 1}
           <select value={draft[player.slot]?.[i] ?? ''} onChange={event => change(player.slot, i, event.target.value)}>
-            <option value="">Выберите способность</option>{allowed.map(ability => <option value={ability.id} key={ability.id}>{ability.name}</option>)}
+            <option value="">Выберите способность</option>{allowed.map(ability => <option value={ability.id} key={ability.id}>{ability.name}{ability.copy && ability.copy > 1 ? ' · копия ' + ability.copy : ''}</option>)}
           </select></label>)}</div></article>)}</div>
     {error && <p className="error" role="alert">{error}</p>}
     <div className="lineup-actions">
@@ -257,10 +261,19 @@ function Team({ view, me, edit }: { view: LobbyView; me: Person; edit?: () => vo
       if ((error as Error).name !== 'AbortError') setError((error as Error).message);
     } finally { setBusy(false); }
   }
+  function shareTeam() {
+    const roster = team.map(player => {
+      const skills = (lobby.assignments[me.id]?.[player.slot] ?? []).map(id => abilities.find(ability => ability.id === id)?.name).filter(Boolean);
+      return player.nickname + (skills.length ? ' — ' + skills.join(', ') : '');
+    });
+    shareInTelegram([view.tournament.name + ' · ' + lobby.name, ...roster,
+      ...(publishedGames && score ? [score.place + ' место · ' + fmt(score.total) + ' б.'] : [])].join('\n'), lobby.id);
+  }
   return <section>
-    <SectionTitle title="Моя команда" detail={team.length ? 'Игроков в составе: ' + team.length : undefined}>
+    <SectionTitle title="Моя команда"  detail={team.length ? 'Игроков в составе: ' + team.length : undefined}>
       {team.length > 0 && <div className="button-row">{edit && <button className="secondary" onClick={edit}>Способности</button>}
         <button className="primary" disabled={busy} onClick={() => void poster(false)}><Download size={16} /> Постер команды</button>
+        <button className="secondary" onClick={shareTeam}><Share2 size={16} /> В Telegram</button>
         {canShare && <button className="secondary" aria-label="Поделиться постером" disabled={busy} onClick={() => void poster(true)}><Share2 size={16} /></button>}</div>}
     </SectionTitle>
     {error && <p className="error" role="alert">{error}</p>}
@@ -285,7 +298,7 @@ function Team({ view, me, edit }: { view: LobbyView; me: Person; edit?: () => vo
 }
 function Standings({ view, me }: { view: LobbyView; me: Person }) {
   const { lobby, people, publishedGames, standings, players, abilities } = view;
-  return <section><SectionTitle title="Турнирная таблица" detail={publishedGames ? 'Опубликовано игр: ' + publishedGames : 'Баллы появятся после публикации результатов.'} />
+  return <section><SectionTitle title="Турнирная таблица" detail={publishedGames ? 'Опубликовано игр: ' + publishedGames + (view.publication ? ' · версия ' + view.publication : '') : 'Баллы появятся после публикации результатов.'} />
     {standings.length ? <div className="panel standings">
       <div className="standing-row heading"><span>Место</span><span>Участник</span><span>Победы</span><span>Бонусы</span><span>Баллы</span></div>
       {standings.map(score => <div key={score.userId} className={score.userId === me.id ? 'mine' : ''}><div className="standing-row">
@@ -296,7 +309,7 @@ function Standings({ view, me }: { view: LobbyView; me: Person }) {
           {score.players.map(row => <div className="score-detail" key={row.slot}>
             <b>{players.find(player => player.slot === row.slot)?.nickname}</b> · {fmt(row.total)} б.
             {(lobby.assignments[score.userId]?.[row.slot] ?? []).map(id => abilities.find(item => item.id === id)?.name).filter(Boolean).map(name => <small key={name}>{name}</small>)}
-            {row.lines.map(line => <small key={line.game}>Игра {line.game}: база {fmt(line.base)}, судьи {fmt(line.judge)}, бонус {fmt(line.bonus)}
+            {row.lines.map(line => <small key={line.game}>Игра {line.game}: исходные {fmt(line.source ?? (line.base + line.judge))}, способности {fmt(line.bonus)}
               {line.bonuses.length ? ' (' + line.bonuses.map(item => item.name + ' +' + fmt(item.points)).join(', ') + ')' : ''}</small>)}</div>)}
           {score.adjustments.map(item => <div className="score-detail" key={item.id}>{item.reason} · {fmt(item.points)} б.</div>)}</details>}</div>)}</div>
       : <Empty text="Таблица появится после вступления участников" />}

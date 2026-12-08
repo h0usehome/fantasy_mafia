@@ -3,8 +3,9 @@ import type { FormEvent, ReactNode } from 'react';
 import { ArrowLeft, ArrowRight, Check, ClipboardList, ImagePlus, LibraryBig, Plus, Swords, Trophy, UserRound, Users, X, Zap } from 'lucide-react';
 import { api, imageSrc, uploadImage } from './api.ts';
 import { Empty, Modal, SectionTitle } from './common.tsx';
-import { formats, stages } from './model.ts';
-import type { Ability, Admin, Entry, Home, LobbyView, Player, Result, Tournament } from './model.ts';
+import { formats, roleLabels, stages } from './model.ts';
+import type { Ability, Admin, Entry, Home, LobbyView, Player, Result, Tournament, AbilityEffect } from './model.ts';
+import { ResultsEditor } from './results-editor.tsx';
 import type { Command } from '../server/game.ts';
 
 type Mutation = (command: Command) => Promise<{ id?: string }>;
@@ -45,6 +46,7 @@ export function AdminPanel({ home, data, refresh, mutate, openRoom }: {
   const [panel, setPanel] = useState<Panel>('tournaments');
   const [editor, setEditor] = useState<{ type: 'tournament' | 'player' | 'ability' | 'lobby'; id?: string }>();
   const [selected, setSelected] = useState<string>();
+  const [query, setQuery] = useState('');
   const [status, setStatus] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -59,6 +61,7 @@ export function AdminPanel({ home, data, refresh, mutate, openRoom }: {
     finally { setBusy(false); }
   }
   if (!data) return <Empty text="Загружаем данные администрирования…" />;
+  const global = home.demo || Boolean(home.me.role);
   return <section className="admin">
     <h1>Администрирование</h1>
     <div className="admin-nav">{links.map(([id, label, Icon]) => <button key={id} className={panel === id ? 'active' : ''} onClick={() => {
@@ -67,25 +70,27 @@ export function AdminPanel({ home, data, refresh, mutate, openRoom }: {
     <ErrorText message={error} />{status && <p className="success" role="status"><Check size={16} /> {status}</p>}
     {panel === 'tournaments' && <>
       {editor?.type === 'tournament' ? <Wizard key={editor.id ?? 'new'} original={data.tournaments.find(item => item.id === editor.id)}
-        data={data} save={save} done={() => setEditor(undefined)} busy={busy} /> :
-        <><SectionTitle title="Турниры"><button className="primary" onClick={() => setEditor({ type: 'tournament' })}><Plus size={17} /> Новый турнир</button></SectionTitle>
-          <div className="panel admin-list">{data.tournaments.map(item => <div key={item.id}><strong>{item.name}</strong><span>{item.size} игроков · {item.games} игр</span>
+        data={data} save={save} done={() => setEditor(undefined)} busy={busy} owner={home.me.role === 'owner'} global={global} /> :
+        <><SectionTitle title="Турниры">{global && <button className="primary" onClick={() => setEditor({ type: 'tournament' })}><Plus size={17} /> Новый турнир</button>}</SectionTitle>
+          <div className="panel admin-list">{data.tournaments.map(item => <div key={item.id}><strong>{item.name}</strong><span>{item.size} игроков · {item.games} игр{item.test ? ' · тестовый' : ''}{item.draft ? ' · черновик' : ''}</span>
             <button className="secondary" onClick={() => setEditor({ type: 'tournament', id: item.id })}>Настроить</button></div>)}</div></>}
     </>}
     {panel === 'lobbies' && <><SectionTitle title="Лобби"><button className="primary" onClick={() => setEditor({ type: 'lobby' })}><Plus size={17} /> Новое лобби</button></SectionTitle>
-      <div className="panel admin-list">{home.lobbies.map(item => <div key={item.id}><strong>{item.name}</strong>
+      <div className="panel admin-list">{home.lobbies.filter(item => data.tournaments.some(t => t.id === item.tournamentId)).map(item => <div key={item.id}><strong>{item.name}</strong>
         <span>{item.count}/{item.capacity} · {stages[item.stage]}</span>
         <button className="secondary" onClick={() => setSelected(selected === item.id ? undefined : item.id)}>Управлять</button></div>)}</div>
       {selected && <ManageLobby key={selected} id={selected} data={data} save={save} openRoom={openRoom} home={home} />}
     </>}
-    {panel === 'players' && <><SectionTitle title="База игроков"><button className="primary" onClick={() => setEditor({ type: 'player' })}><Plus size={17} /> Добавить игрока</button></SectionTitle>
-      <div className="panel admin-list">{data.players.map(item => <div key={item.id}>{item.image && <img src={imageSrc(item.image)} alt="" />}
-        <strong>{item.nickname}</strong><span>{data.tournaments.filter(tournament => tournament.roster.some(entry => entry.playerId === item.id || entry.scoreIds?.includes(item.id)))
+    {panel === 'players' && <><SectionTitle title="База игроков">{global && <button className="primary" onClick={() => setEditor({ type: 'player' })}><Plus size={17} /> Добавить игрока</button>}</SectionTitle>
+      <Field title="Поиск по никнейму"><input type="search" value={query} onChange={event => setQuery(event.target.value)} /></Field>
+      <div className="panel admin-list">{data.players.filter(item => item.nickname.toLowerCase().includes(query.trim().toLowerCase())).map(item => <div key={item.id}>{item.image && <img src={imageSrc(item.image)} alt="" />}
+        <strong>{item.nickname}{item.active === false ? ' · неактивен' : ''}</strong><span>{data.tournaments.filter(tournament => tournament.roster.some(entry => entry.playerId === item.id || entry.scoreIds?.includes(item.id)))
           .map(tournament => tournament.name).join(', ') || 'Без турниров'}</span>
-        <button className="secondary" onClick={() => setEditor({ type: 'player', id: item.id })}>Изменить</button></div>)}</div></>}
-    {panel === 'abilities' && <><SectionTitle title="Библиотека способностей"><button className="primary" onClick={() => setEditor({ type: 'ability' })}><Plus size={17} /> Добавить способность</button></SectionTitle>
-      <div className="panel admin-list">{data.abilities.map(item => <div key={item.id}><strong>{item.name}</strong><span>{item.description}</span>
-        <button className="secondary" onClick={() => setEditor({ type: 'ability', id: item.id })}>Изменить</button></div>)}</div></>}
+        {global && <button className="secondary" onClick={() => setEditor({ type: 'player', id: item.id })}>Изменить</button>}</div>)}</div></>}
+    {panel === 'abilities' && <><SectionTitle title="Библиотека способностей">{global && <button className="primary" onClick={() => setEditor({ type: 'ability' })}><Plus size={17} /> Добавить способность</button>}</SectionTitle>
+      <div className="panel admin-list">{data.abilities.map(item => <div key={item.id}><strong>{item.name}{item.version ? ' · версия ' + item.version : ''}</strong><span>{item.description}</span>
+        {global && <button className="secondary" onClick={() => setEditor({ type: 'ability', id: item.id })}>{data.relational ? 'Новая версия' : 'Изменить'}</button>}</div>)}</div>
+      {data.relational && <SkillSets data={data} global={global} save={save} busy={busy} />}</>}
     {panel === 'users' && <><SectionTitle title="Пользователи" /><div className="panel admin-list">{data.people.map(item => <div key={item.id}>
       <strong>{item.name}</strong><span>{item.admin ? 'Администратор' : 'Участник'} · лобби: {data.membershipCounts[item.id] ?? 0}</span></div>)}</div></>}
     {panel === 'results' && <Results data={data} save={save} busy={busy} />}
@@ -97,7 +102,7 @@ export function AdminPanel({ home, data, refresh, mutate, openRoom }: {
         await save({ type: 'savePlayer', player }); setEditor(undefined);
       }} /></Modal>}
     {editor?.type === 'ability' && <Modal title={editor.id ? 'Настройка способности' : 'Новая способность'} close={() => setEditor(undefined)}>
-      <AbilityForm original={data.abilities.find(item => item.id === editor.id)} busy={busy} save={async ability => {
+      <AbilityForm original={data.abilities.find(item => item.id === editor.id)} busy={busy} relational={data.relational} save={async ability => {
         await save({ type: 'saveAbility', ability }); setEditor(undefined);
       }} /></Modal>}
     {editor?.type === 'lobby' && <Modal title="Новое лобби" close={() => setEditor(undefined)}>
@@ -111,31 +116,58 @@ function PlayerForm({ original, busy, save }: { original?: Player; busy: boolean
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const data = new FormData(event.currentTarget);
-    void save({ id: original?.id, nickname: text(data, 'nickname'), note: text(data, 'note'), image }).catch(error => setError(error.message));
+    void save({ id: original?.id, nickname: text(data, 'nickname'), note: text(data, 'note'), image, active: data.has('active') }).catch(error => setError(error.message));
   };
   return <form className="form" onSubmit={submit}><Field title="Никнейм"><input name="nickname" defaultValue={original?.nickname} required maxLength={100} /></Field>
     <Field title="Дополнительная информация"><textarea name="note" defaultValue={original?.note} maxLength={1200} /></Field>
+    <label className="check"><input name="active" type="checkbox" defaultChecked={original?.active !== false} />Активный игрок</label>
     <ImageInput label="Основная фотография" value={image} change={setImage} /><ErrorText message={error} />
     <button className="primary" disabled={busy}>Сохранить игрока</button></form>;
 }
-function AbilityForm({ original, busy, save, roles, events, withName = true }: {
-  original?: Ability; busy: boolean; save: (item: Omit<Ability, 'id'> & { id?: string }) => Promise<void>; roles?: string[]; events?: string[]; withName?: boolean;
+function AbilityForm({ original, busy, save, roles, events, withName = true, relational }: {
+  original?: Ability; busy: boolean; save: (item: Omit<Ability, 'id'> & { id?: string }) => Promise<void>; roles?: string[]; events?: string[]; withName?: boolean; relational?: boolean;
 }) {
   const [error, setError] = useState('');
   const [image, setImage] = useState(original?.image ?? '');
   const [condition, setCondition] = useState<Ability['condition']>(original?.condition ?? 'win');
+  const [effectType, setEffectType] = useState<AbilityEffect['type']>(original?.effect?.type ?? 'fixed_bonus');
   const options = condition === 'role' ? roles : events;
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const data = new FormData(event.currentTarget);
-    void save({ id: original?.id, name: withName ? text(data, 'name') : original!.name, description: text(data, 'description'), image, condition,
-      key: text(data, 'key'), bonus: Number(data.get('bonus')), multiplier: Number(data.get('multiplier')), limit: Number(data.get('limit')) })
+    const effect: AbilityEffect | undefined = relational ? { type: effectType, amount: Number(data.get('amount')),
+      metric: (text(data, 'metric') || undefined) as AbilityEffect['metric'], roles: data.getAll('effectRole').length
+        ? data.getAll('effectRole') as AbilityEffect['roles'] : undefined,
+      win: text(data, 'win') ? text(data, 'win') === 'win' : undefined, guess: (text(data, 'guess') || undefined) as AbilityEffect['guess'],
+      pu: text(data, 'pu') ? text(data, 'pu') === 'yes' : undefined,
+      minJudge: text(data, 'judge') ? Number(data.get('judge')) : undefined, testOnly: data.has('testOnly'),
+    } : undefined;
+    void save({ id: original?.id, name: withName ? text(data, 'name') : original!.name, description: text(data, 'description'), image, condition: relational ? 'any' : condition, effect,
+      key: text(data, 'key'), bonus: Number(data.get('bonus') ?? 0), multiplier: Number(data.get('multiplier') ?? 1), limit: Number(data.get('limit') ?? 0) })
       .catch(error => setError(error.message));
   };
   return <form className="form" onSubmit={submit}>
     {withName && <Field title="Название"><input name="name" defaultValue={original?.name} required maxLength={100} /></Field>}
     <Field title="Описание"><textarea name="description" defaultValue={original?.description} maxLength={1200} /></Field>
-    <Field title="Условие срабатывания"><select value={condition} onChange={event => setCondition(event.target.value as Ability['condition'])}>
+    {relational ? <><Field title="Тип эффекта"><select value={effectType} onChange={event => setEffectType(event.target.value as AbilityEffect['type'])}>
+        <option value="fixed_bonus">Фиксированная прибавка</option><option value="positive_metric_multiplier">Доля положительного показателя</option></select></Field>
+      <Field title={effectType === 'fixed_bonus' ? 'Дополнительные баллы' : 'Коэффициент (0,15 означает 15%)'}>
+        <input name="amount" type="number" min="0" max="100" step="0.0001" defaultValue={original?.effect?.amount ?? 0.5} required /></Field>
+      {effectType === 'positive_metric_multiplier' && <Field title="Показатель"><select name="metric" defaultValue={original?.effect?.metric}>
+        <option value="base_points">Баллы за победу</option><option value="judge_points">Баллы ведущих</option>
+        <option value="lh_points">ЛХ</option><option value="ci_points">Ci</option></select></Field>}
+      <fieldset className="filters"><legend>Роли</legend>{Object.entries(roleLabels).map(([id, label]) =>
+        <label key={id} className="check"><input type="checkbox" name="effectRole" value={id}
+          defaultChecked={original?.effect?.roles?.some(role => role === id)} />{label}</label>)}</fieldset>
+      <div className="form-row"><Field title="Исход партии"><select name="win" defaultValue={original?.effect?.win === undefined ? '' : original.effect.win ? 'win' : 'loss'}>
+        <option value="">Любой</option><option value="win">Победа</option><option value="loss">Поражение</option></select></Field>
+        <Field title="Угадайка"><select name="guess" defaultValue={original?.effect?.guess ?? ''}>
+          <option value="">Любая</option><option value="win">Победа</option><option value="loss">Поражение</option></select></Field>
+        <Field title="ПУ"><select name="pu" defaultValue={original?.effect?.pu === undefined ? '' : original.effect.pu ? 'yes' : 'no'}>
+          <option value="">Любая отметка</option><option value="yes">Есть</option><option value="no">Нет</option></select></Field>
+        <Field title="Баллы ведущих от"><input name="judge" type="number" step="0.0001" defaultValue={original?.effect?.minJudge} /></Field></div>
+      <label className="check"><input name="testOnly" type="checkbox" defaultChecked={original?.effect?.testOnly} />Только для тестовых турниров</label></>
+      : <><Field title="Условие срабатывания"><select value={condition} onChange={event => setCondition(event.target.value as Ability['condition'])}>
       <option value="any">Участие</option><option value="win">Победа</option><option value="loss">Поражение</option>
       <option value="role">Роль</option><option value="event">Событие</option></select></Field>
     {(condition === 'event' || condition === 'role') && <Field title={condition === 'role' ? 'Роль' : 'Событие'}>
@@ -143,18 +175,18 @@ function AbilityForm({ original, busy, save, roles, events, withName = true }: {
         : <input key={condition} name="key" defaultValue={original?.key} required />}</Field>}
     <div className="form-row"><Field title="Доп. баллы"><input name="bonus" type="number" min="0" max="100" step="0.01" defaultValue={original?.bonus ?? 1} required /></Field>
       <Field title="Множитель"><input name="multiplier" type="number" min="1" max="10" step="0.01" defaultValue={original?.multiplier ?? 1} required /></Field>
-      <Field title="Лимит (0 — без лимита)"><input name="limit" type="number" min="0" max="100" defaultValue={original?.limit ?? 0} required /></Field></div>
+      <Field title="Лимит (0 — без лимита)"><input name="limit" type="number" min="0" max="100" defaultValue={original?.limit ?? 0} required /></Field></div></>}
     <ImageInput label="Изображение карточки" value={image} change={setImage} /><ErrorText message={error} />
     <button className="primary" disabled={busy}>Сохранить способность</button>
   </form>;
 }
 
 const steps = ['Турнир', 'Игроки', 'Способности', 'Правила', 'Предпросмотр'];
-function Wizard({ original, data, save, done, busy }: { original?: Tournament; data: Admin; save: Mutation; done: () => void; busy: boolean }) {
+function Wizard({ original, data, save, done, busy, owner, global }: { original?: Tournament; data: Admin; save: Mutation; done: () => void; busy: boolean; owner: boolean; global: boolean }) {
   const today = new Date().toISOString().slice(0, 10);
   const [form, setForm] = useState<Omit<Tournament, 'id'> & { id?: string }>(original ?? {
     name: '', cover: '', description: '', start: today, end: today, games: 8, size: 12, roster: [], abilities: [], abilityCount: 1,
-    roles: ['Мирный', 'Мафия', 'Шериф', 'Дон'], events: [], status: 'upcoming',
+    roles: data.relational ? Object.keys(roleLabels) : ['Мирный', 'Мафия', 'Шериф', 'Дон'], events: [], status: 'upcoming', draft: Boolean(data.relational),
   });
   const [step, setStep] = useState(0);
   const [search, setSearch] = useState('');
@@ -175,7 +207,27 @@ function Wizard({ original, data, save, done, busy }: { original?: Tournament; d
     <SectionTitle title={original ? 'Настройка турнира' : 'Новый турнир'}><button className="secondary" onClick={done}>К списку</button></SectionTitle>
     <div className="wizard-steps">{steps.map((name, i) => <button className={i === step ? 'active' : ''} key={name} disabled={i > step} onClick={() => setStep(i)}>
       <span>{i + 1}</span>{name}</button>)}</div>
-    <form className="form panel wizard-form" onSubmit={next}>
+    {data.relational && global && original && <details className="panel manage"><summary>Администраторы турнира</summary>
+      <form className="form" onSubmit={event => {
+        event.preventDefault();
+        void save({ type: 'assignAdmins', tournamentId: original.id, users: new FormData(event.currentTarget).getAll('manager').map(String) })
+          .catch(error => setError(error.message));
+      }}>{data.people.filter(person => !person.test).map(person => <label className="check" key={person.id}>
+        <input type="checkbox" name="manager" value={person.id} defaultChecked={data.tournamentAdmins?.[original.id]?.includes(person.id)} />{person.name}</label>)}
+        <button className="secondary" disabled={busy}>Сохранить администраторов</button></form></details>}
+    {data.relational && original && <details className="panel manage"><summary>Баллы при вводе новых результатов</summary>
+      <form className="form form-row" onSubmit={event => {
+        event.preventDefault();
+        const fields = new FormData(event.currentTarget);
+        void save({ type: 'saveScoringRule', tournamentId: original.id, name: text(fields, 'name'),
+          win: Number(fields.get('win')), loss: Number(fields.get('loss')) }).catch(error => setError(error.message));
+      }}>
+        <Field title="Название правил"><input name="name" defaultValue={original.scoringDefaults?.name ?? 'MafiaFantasy'} required maxLength={100} /></Field>
+        <Field title="Баллы за победу"><input name="win" type="number" step="0.0001" defaultValue={original.scoringDefaults?.win ?? 0} required /></Field>
+        <Field title="Баллы за поражение"><input name="loss" type="number" step="0.0001" defaultValue={original.scoringDefaults?.loss ?? 0} required /></Field>
+        <button className="secondary" disabled={busy}>Сохранить версию правил</button>
+      </form></details>}
+    <form className="form panel wizard-form"  onSubmit={next}>
       {step === 0 && <><Field title="Название"><input required maxLength={100} value={form.name} onChange={event => put('name', event.target.value)} /></Field>
         <Field title="Описание"><textarea value={form.description} maxLength={1200} onChange={event => put('description', event.target.value)} /></Field>
         <ImageInput label="Обложка турнира" value={form.cover} change={value => put('cover', value)} />
@@ -183,20 +235,27 @@ function Wizard({ original, data, save, done, busy }: { original?: Tournament; d
           <Field title="Дата окончания"><input type="date" required value={form.end} onChange={event => put('end', event.target.value)} /></Field></div>
         <div className="form-row"><Field title="Число игр"><input type="number" min="1" max="100" required value={form.games} onChange={event => put('games', Number(event.target.value))} /></Field>
           <Field title="Число игроков"><select value={form.size} onChange={event => put('size', Number(event.target.value))}>{formats.map(item => <option key={item}>{item}</option>)}</select></Field>
-          <Field title="Статус турнира"><select value={form.status} onChange={event => put('status', event.target.value as Tournament['status'])}>
-            {Object.entries(displayStatus).map(([value, name]) => <option value={value} key={value}>{name}</option>)}</select></Field></div></>}
+          {data.relational ? <>{form.status === 'upcoming' && <label className="check"><input type="checkbox" checked={!form.draft}
+            onChange={event => put('draft', !event.target.checked)} />Открыть регистрацию</label>}
+            {owner && <label className="check"><input type="checkbox" disabled={!!original} checked={Boolean(form.test)}
+            onChange={event => put('test', event.target.checked)} />Тестовый турнир</label>}</> : <Field title="Статус турнира"><select value={form.status} onChange={event => put('status', event.target.value as Tournament['status'])}>
+            {Object.entries(displayStatus).map(([value, name]) => <option value={value} key={value}>{name}</option>)}</select></Field>}</div></>}
       {step === 1 && <><SectionTitle title="Состав турнира" detail={form.roster.length + ' из ' + form.size} />
         <div className="form-row"><Field title="Поиск по базе"><input value={search} onChange={event => setSearch(event.target.value)} /></Field>
           <Field title="Игрок"><select value={selected} onChange={event => setSelected(event.target.value)}><option value="">Выберите из базы</option>
-            {data.players.filter(player => player.nickname.toLowerCase().includes(search.toLowerCase()) && !form.roster.some(item => item.playerId === player.id))
+            {data.players.filter(player => player.active !== false && player.nickname.toLowerCase().includes(search.toLowerCase()) && !form.roster.some(item => item.playerId === player.id))
               .map(item => <option key={item.id} value={item.id}>{item.nickname}</option>)}</select></Field></div>
         <div className="button-row"><button type="button" className="secondary" disabled={!selected || form.roster.length >= form.size} onClick={() => {
           put('roster', [...form.roster, { playerId: selected }]); setSelected('');
-        }}>Добавить в состав</button><button type="button" className="secondary" disabled={form.roster.length >= form.size} onClick={() => setDialog('player')}>Создать игрока</button></div>
+        }}>Добавить в состав</button><button type="button" className="secondary" disabled={!global || form.roster.length >= form.size} onClick={() => setDialog('player')}>Создать игрока</button></div>
         <div className="admin-list">{form.roster.map(item => <div key={item.playerId}><strong>{item.nickname || data.players.find(player => player.id === item.playerId)?.nickname}</strong>
           <button type="button" className="secondary" onClick={() => { setEntry(item); setDialog('override'); }}>Данные для турнира</button>
           <button type="button" className="icon-button" aria-label="Убрать из состава" onClick={() => put('roster', form.roster.filter(found => found !== item))}><X size={16} /></button></div>)}</div></>}
-      {step === 2 && <><div className="form-row"><Field title="Способностей на игрока"><input type="number" min="0" max="4" required value={form.abilityCount}
+      {step === 2 && (data.relational ? <><SectionTitle title="Наборы способностей" detail="Для каждого лобби можно выбрать один из отмеченных наборов." />
+        {(data.skillSets ?? []).filter(set => set.active).map(set => <label className="check" key={set.id}>
+          <input type="checkbox" checked={(form.skillSetIds ?? []).includes(set.id)} disabled={original?.skillSetIds?.includes(set.id)}
+            onChange={event => put('skillSetIds', event.target.checked ? [...(form.skillSetIds ?? []), set.id] : (form.skillSetIds ?? []).filter(id => id !== set.id))} />
+          {set.name} · {set.items.reduce((sum, item) => sum + item.copies, 0)} копий</label>)}</> : <><div className="form-row"><Field title="Способностей на игрока"><input type="number" min="0" max="4" required value={form.abilityCount}
         onChange={event => put('abilityCount', Number(event.target.value))} /></Field></div>
         <button type="button" className="secondary" onClick={() => setDialog('ability')}><Plus size={16} /> Создать способность</button>
         <div className="admin-list">{data.abilities.map(item => {
@@ -204,12 +263,15 @@ function Wizard({ original, data, save, done, busy }: { original?: Tournament; d
           return <div key={item.id}><label className="check"><input type="checkbox" checked={!!used} onChange={event => put('abilities',
             event.target.checked ? [...form.abilities, item] : form.abilities.filter(ability => ability.id !== item.id))} />{item.name}</label>
             {used && <button type="button" className="secondary" onClick={() => { setSelected(item.id); setDialog('override'); }}>Условия турнира</button>}</div>;
-        })}</div></>}
-      {step === 3 && <Rules roles={form.roles} events={form.events} setRoles={roles => put('roles', roles)} setEvents={events => put('events', events)} />}
+        })}</div></>)}
+      {step === 3 && (data.relational ? <><SectionTitle title="Правила начисления" />
+        <p>Исходные очки складываются из баллов за победу и дополнительных баллов за вычетом штрафов. Способности добавляют бонусы, а администратор может внести корректировки.</p>
+        <p className="muted">Параметры эффектов задаются в версиях способностей. Равные очки дают одинаковое место.</p></> :
+        <Rules roles={form.roles} events={form.events} setRoles={roles => put('roles', roles)} setEvents={events => put('events', events)} />)}
       {step === 4 && <div className="preview">{form.cover && <img src={imageSrc(form.cover)} alt="" />}<h3>{form.name}</h3><p>{form.description}</p>
         <dl><dt>Даты</dt><dd>{form.start} – {form.end}</dd><dt>Игроки</dt><dd>{form.roster.map(item => item.nickname || data.players.find(p => p.id === item.playerId)?.nickname).join(', ')}</dd>
           <dt>Игры</dt><dd>{form.games}</dd><dt>Способности ({form.abilityCount} на игрока)</dt><dd>{form.abilities.map(item => item.name).join(', ') || '—'}</dd>
-          <dt>Роли</dt><dd>{form.roles.join(', ')}</dd><dt>События</dt><dd>{form.events.join(', ') || '—'}</dd></dl></div>}
+          <dt>Роли</dt><dd>{form.roles.map(role => roleLabels[role] ?? role).join(', ')}</dd><dt>События</dt><dd>{form.events.join(', ') || '—'}</dd></dl></div>}
       <ErrorText message={error} /><div className="modal-actions">{step > 0 && <button type="button" className="secondary" onClick={() => setStep(step - 1)}><ArrowLeft size={16} /> Назад</button>}
         <button className="primary" disabled={busy}>{step === 4 ? 'Сохранить турнир' : 'Далее'} {step < 4 && <ArrowRight size={16} />}</button></div>
     </form>
@@ -241,19 +303,59 @@ function Rules({ roles, events, setRoles, setEvents }: { roles: string[]; events
     <Field title="Игровые события через запятую"><input defaultValue={events.join(', ')} onChange={event => setEvents(list(event.target.value))} /></Field>
     <p className="muted">Используйте эти названия в условиях способностей и при вводе результатов.</p></>;
 }
+function SkillSets({ data, save, busy, global }: { data: Admin; save: Mutation; busy: boolean; global: boolean }) {
+  const [creating, setCreating] = useState(false);
+  const [copies, setCopies] = useState<Record<string, number>>({});
+  const [message, setMessage] = useState('');
+  return <section className="panel manage"><SectionTitle title="Наборы способностей">
+    {global && <button className="secondary" onClick={() => setCreating(!creating)}>{creating ? 'Скрыть форму' : 'Создать набор'}</button>}
+  </SectionTitle>
+    {(data.skillSets ?? []).map(set => <details key={set.id}><summary>{set.name} · версия {set.version}</summary>
+      <ul>{set.items.map(item => <li key={item.abilityId}>{data.abilities.find(ability => ability.id === item.abilityId)?.name} × {item.copies}</li>)}</ul>
+    </details>)}
+    {creating && <form className="form" onSubmit={event => {
+      event.preventDefault(); setMessage('');
+      const form = new FormData(event.currentTarget);
+      const items = Object.entries(copies).filter(([, count]) => count > 0).map(([abilityId, count]) => ({ abilityId, copies: count }));
+      void save({ type: 'saveSkillSet', name: text(form, 'name'), description: text(form, 'description'), items })
+        .then(() => { setCreating(false); setCopies({}); }).catch(error => setMessage(error.message));
+    }}><Field title="Название набора"><input required name="name" maxLength={100} /></Field>
+      <Field title="Описание"><textarea name="description" maxLength={1200} /></Field>
+      <div className="form-row">{data.abilities.map(item => <Field key={item.id} title={item.name + ' · версия ' + (item.version ?? 1)}>
+        <input type="number" min="0" max="60" value={copies[item.id] ?? 0} onChange={event => setCopies({ ...copies, [item.id]: Number(event.target.value) })} />
+      </Field>)}</div>
+      <ErrorText message={message} /><button className="primary" disabled={busy || !Object.values(copies).some(Boolean)}>Сохранить набор</button>
+    </form>}
+  </section>;
+}
+function readLobbyOptions(form: FormData) {
+  return { teamSize: text(form, 'teamSize') ? Number(form.get('teamSize')) : undefined,
+    abilityCount: text(form, 'abilityCount') === '2' ? 2 as const : 1 as const,
+    skillSetId: text(form, 'skillSet') || undefined, allowSpectators: form.has('spectators') };
+}
+function LobbyOptions({ data, tournamentId, lobby }: { data: Admin; tournamentId?: string; lobby?: LobbyView['lobby'] }) {
+  return <><Field title="Игроков на команду"><input type="number" name="teamSize" min="1" max="15" defaultValue={lobby?.teamSize ?? 2} required /></Field>
+    <Field title="Способностей на игрока"><select name="abilityCount" defaultValue={lobby?.abilityCount ?? 1}><option value="1">1</option><option value="2">2</option></select></Field>
+    <Field title="Набор способностей"><select key={tournamentId} name="skillSet" defaultValue={lobby?.skillSetId ?? ''}>
+      <option value="">Первый набор турнира</option>{data.skillSets?.filter(set => data.tournaments.find(item => item.id === tournamentId)?.skillSetIds?.includes(set.id))
+        .map(set => <option key={set.id} value={set.id}>{set.name}</option>)}</select></Field>
+    <label className="check"><input type="checkbox" name="spectators" defaultChecked={lobby?.allowSpectators} />Разрешить зрителей после старта</label></>;
+}
 function LobbyForm({ data, busy, save }: { data: Admin; busy: boolean; save: (command: Command) => Promise<void> }) {
   const [error, setError] = useState('');
+  const [tournamentId, setTournamentId] = useState('');
   return <form className="form" onSubmit={event => {
-    event.preventDefault(); const data = new FormData(event.currentTarget);
-    void save({ type: 'createLobby', tournamentId: text(data, 'tournament'), name: text(data, 'name'), password: text(data, 'password'),
-      capacity: Number(data.get('capacity')), mode: text(data, 'mode') as 'free' | 'exclusive' }).catch(error => setError(error.message));
+    event.preventDefault(); const form = new FormData(event.currentTarget);
+    void save({ type: 'createLobby', tournamentId, name: text(form, 'name'), password: text(form, 'password'),
+      capacity: Number(form.get('capacity')), mode: data.relational ? 'exclusive' : text(form, 'mode') as 'free' | 'exclusive',
+      ...(data.relational ? readLobbyOptions(form) : {}) }).catch(error => setError(error.message));
   }}>
-    <Field title="Турнир"><select name="tournament" required><option value="">Выберите турнир</option>{data.tournaments.filter(t => t.status !== 'completed')
+    <Field title="Турнир"><select name="tournament" required value={tournamentId} onChange={event => setTournamentId(event.target.value)}><option value="">Выберите турнир</option>{data.tournaments.filter(t => t.status !== 'completed')
       .map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></Field>
     <Field title="Название лобби"><input name="name" maxLength={100} required /></Field>
     <Field title="Пароль для вступления"><input name="password" type="password" minLength={4} maxLength={100} required autoComplete="new-password" /></Field>
-    <Field title="Вместимость"><input type="number" name="capacity" defaultValue="6" min="2" max="30" required /></Field>
-    <Field title="Способности"><select name="mode"><option value="free">Свободный выбор</option><option value="exclusive">Эксклюзивный драфт</option></select></Field>
+    <Field title="Вместимость"><input type="number" name="capacity" defaultValue={data.relational ? 5 : 6} min="2" max="30" required /></Field>
+    {data.relational ? <LobbyOptions data={data} tournamentId={tournamentId} /> : <Field title="Способности"><select name="mode"><option value="free">Свободный выбор</option><option value="exclusive">Эксклюзивный драфт</option></select></Field>}
     <ErrorText message={error} /><button className="primary" disabled={busy}>Создать лобби</button>
   </form>;
 }
@@ -261,11 +363,12 @@ function ManageLobby({ id, data, home, save, openRoom }: { id: string; data: Adm
   const [view, setView] = useState<LobbyView>();
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const [confirm, setConfirm] = useState<'undo' | 'complete'>();
+  const [confirm, setConfirm] = useState<'undo' | 'complete' | 'reset'>();
   const load = () => api<LobbyView>('lobbies/' + id).then(setView).catch(error => setError(error.message));
   useEffect(() => { void load(); }, [id, home, data]);
   if (!view) return error ? <ErrorText message={error} /> : null;
-  const { lobby, people } = view;
+  const { lobby, people, tournament } = view;
+  const isTest = data.relational && tournament.test && home.me.role === 'owner';
   async function run(command: Command) {
     setBusy(true); setError('');
     try { await save(command); await load(); setConfirm(undefined); }
@@ -282,15 +385,33 @@ function ManageLobby({ id, data, home, save, openRoom }: { id: string; data: Adm
       {['draft', 'abilities', 'confirmation', 'waiting'].includes(lobby.stage) && lobby.picks.length > 0 && <button className="secondary" onClick={() => setConfirm('undo')}>Отменить последний пик</button>}
       {lobby.stage === 'waiting' && <><button className="secondary" disabled={busy} onClick={() => void run({ type: 'control', lobbyId: id, action: 'reopen' })}>Открыть составы</button>
         <button className="primary" disabled={busy} onClick={() => void run({ type: 'control', lobbyId: id, action: 'begin' })}>Запустить турнир</button></>}
-      {lobby.stage === 'playing' && <button className="primary" onClick={() => setConfirm('complete')}>Завершить лобби</button>}
+      {!data.relational && lobby.stage === 'playing' && <button className="primary" onClick={() => setConfirm('complete')}>Завершить лобби</button>}
     </div>
+    {isTest && <div className="button-row">
+      {lobby.stage === 'recruiting' && lobby.members.length < lobby.capacity &&
+        <button className="secondary" disabled={busy} onClick={() => void run({ type: 'testLobby', lobbyId: id, action: 'fill' })}>Заполнить тестовыми менеджерами</button>}
+      {['draft', 'abilities', 'confirmation'].includes(lobby.stage) &&
+        <button className="secondary" disabled={busy || lobby.paused} onClick={() => void run({ type: 'testLobby', lobbyId: id, action: 'auto' })}>Выполнить тестовые ходы</button>}
+      {lobby.stage !== 'recruiting' && <button className="secondary" disabled={busy} onClick={() => setConfirm('reset')}>Сбросить тестовый драфт</button>}
+    </div>}
+    {data.relational && lobby.stage === 'recruiting' && <details><summary>Настройки лобби и пароль</summary>
+      <form className="form" onSubmit={event => {
+        event.preventDefault(); const form = new FormData(event.currentTarget);
+        void run({ type: 'configureLobby', lobbyId: id, name: text(form, 'name'), capacity: Number(form.get('capacity')),
+          password: text(form, 'password') || undefined, ...readLobbyOptions(form) });
+      }}><Field title="Название"><input name="name" defaultValue={lobby.name} required /></Field>
+        <Field title="Вместимость"><input name="capacity" type="number" defaultValue={lobby.capacity} min="2" max="30" required /></Field>
+        <Field title="Новый пароль"><input name="password" type="password" autoComplete="new-password" minLength={4} maxLength={100} /></Field>
+        <LobbyOptions data={data} tournamentId={tournament.id} lobby={lobby} />
+        <button className="secondary" disabled={busy}>Сохранить настройки</button></form>
+      </details>}
     <div className="admin-list">{people.map(person => <div key={person.id}><strong>{person.name}</strong>
       <span>{lobby.confirmed.includes(person.id) ? 'Состав подтверждён' : ''}</span></div>)}</div>
     {lobby.stage === 'recruiting' && <form className="form form-row" onSubmit={event => {
       event.preventDefault(); const data = new FormData(event.currentTarget);
       void run({ type: 'member', lobbyId: id, add: text(data, 'add') || undefined, remove: text(data, 'remove') || undefined });
     }}><Field title="Исключить"><select name="remove"><option value="">—</option>{people.map(person => <option value={person.id} key={person.id}>{person.name}</option>)}</select></Field>
-      <Field title="Добавить"><select name="add"><option value="">—</option>{data.people.filter(person => !lobby.members.includes(person.id)).map(person =>
+      <Field title="Добавить"><select name="add"><option value="">—</option>{data.people.filter(person => !lobby.members.includes(person.id) && (!person.test || isTest)).map(person =>
         <option value={person.id} key={person.id}>{person.name}</option>)}</select></Field>
       <button className="secondary" disabled={busy}>Изменить участников</button></form>}
     {['playing', 'completed'].includes(lobby.stage) && <form className="form form-row" onSubmit={event => {
@@ -299,9 +420,9 @@ function ManageLobby({ id, data, home, save, openRoom }: { id: string; data: Adm
     }}><Field title="Участник"><select name="user" required>{people.map(person => <option value={person.id} key={person.id}>{person.name}</option>)}</select></Field>
       <Field title="Корректировка"><input name="points" type="number" step="0.01" required /></Field>
       <Field title="Причина"><input name="reason" required maxLength={100} /></Field><button className="secondary" disabled={busy}>Начислить</button></form>}
-    {confirm && <Modal title={confirm === 'undo' ? 'Отменить последний пик?' : 'Завершить лобби?'} close={() => setConfirm(undefined)}>
-      <p>{confirm === 'undo' ? 'Драфт будет поставлен на паузу. Участникам потребуется заново подтвердить составы.' : 'Лобби перейдёт в историю участников.'}</p>
-      <ErrorText message={error} /><button className="primary" disabled={busy} onClick={() => void run({ type: 'control', lobbyId: id, action: confirm })}>Подтвердить</button></Modal>}
+    {confirm && <Modal title={confirm === 'undo' ? 'Отменить последний пик?' : confirm === 'reset' ? 'Сбросить тестовый драфт?' : 'Завершить лобби?'} close={() => setConfirm(undefined)}>
+      <p>{confirm === 'undo' ? 'Драфт будет поставлен на паузу. Участникам потребуется заново подтвердить составы.' : confirm === 'reset' ? 'Лобби вернётся к набору. Исходные партии и опубликованные версии сохранятся.' : 'Лобби перейдёт в историю участников.'}</p>
+      <ErrorText message={error} /><button className="primary" disabled={busy} onClick={() => void run(confirm === 'reset' ? { type: 'testLobby', lobbyId: id, action: 'reset' } : { type: 'control', lobbyId: id, action: confirm })}>Подтвердить</button></Modal>}
   </div>;
 }
 
@@ -310,7 +431,8 @@ function Results({ data, save, busy }: { data: Admin; save: Mutation; busy: bool
   const tournament = data.tournaments.find(item => item.id === tournamentId);
   return <><SectionTitle title="Результаты игр" /><Field title="Турнир"><select value={tournamentId} onChange={event => setTournament(event.target.value)}>
     <option value="">Выберите турнир</option>{data.tournaments.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}</select></Field>
-    {tournament && <ResultForms key={tournament.id} tournament={tournament} data={data} save={save} busy={busy} />}</>;
+    {tournament && (data.relational ? <ResultsEditor key={tournament.id} tournament={tournament} data={data} save={save} busy={busy} />
+      : <ResultForms key={tournament.id} tournament={tournament} data={data} save={save} busy={busy} />)}</>;
 }
 function ResultForms({ tournament, data, save, busy }: { tournament: Tournament; data: Admin; save: Mutation; busy: boolean }) {
   const [game, setGame] = useState(1);
@@ -338,7 +460,7 @@ function ResultForms({ tournament, data, save, busy }: { tournament: Tournament;
       <div className="form-row"><Field title="Игрок"><select name="player" defaultValue={current?.playerId} required><option value="">Выберите игрока</option>
         {participants.map(id => <option key={id} value={id}>{data.players.find(player => player.id === id)?.nickname}</option>)}</select></Field>
         <Field title="Роль"><select name="role" defaultValue={current?.role}>{tournament.roles.map(item => <option key={item}>{item}</option>)}</select></Field>
-        <Field title="Исход"><select name="outcome" defaultValue={current?.outcome}><option value="win">Победа</option><option value="loss">Поражение</option></select></Field></div>
+        <Field title="Исход"><select name="outcome" defaultValue={current?.outcome ?? undefined}><option value="win">Победа</option><option value="loss">Поражение</option></select></Field></div>
       <div className="form-row"><Field title="Базовые баллы"><input type="number" name="base" step="0.01" defaultValue={current?.base ?? 0} required /></Field>
         <Field title="Баллы судей"><input type="number" name="judge" step="0.01" defaultValue={current?.judge ?? 0} required /></Field>
         {tournament.events.map((item, i) => <Field title={item} key={item}><input type="number" min="0" max="30" name={'event-' + i} defaultValue={current?.events[item] ?? 0} required /></Field>)}</div>

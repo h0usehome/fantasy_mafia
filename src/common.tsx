@@ -6,7 +6,11 @@ import type { Ability, Person } from './model.ts';
 
 export const colors = ['#b29cff', '#f1be89', '#9bdccb', '#ec9cbe', '#a5c6ff', '#dac2ef'];
 export const fmt = (value: number) => new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 }).format(value);
-export const shortDate = (date: string) => new Intl.DateTimeFormat('ru-RU', { day: 'numeric', month: 'long', timeZone: 'UTC' }).format(new Date(date));
+const dateFormat = new Intl.DateTimeFormat('ru-RU', { day: 'numeric', month: 'long', timeZone: 'UTC' });
+export function shortDate(date: string) {
+  const time = Date.parse(date);
+  return Number.isFinite(time) ? dateFormat.format(time) : 'Дата уточняется';
+}
 export const personName = (people: Person[], id: string) => people.find(person => person.id === id)?.name ?? 'Участник';
 
 export function Avatar({ person, index = 0 }: { person?: Person; index?: number }) {
@@ -38,7 +42,7 @@ export function AbilityCard({ ability, index, chosen, select, disabled }: {
   return <article className={'ability-card ' + (chosen ? 'claimed' : '')}>
     <AbilityArt ability={ability} index={index} />
     <div className="ability-copy"><strong>{ability.name}</strong><p>{ability.description}</p>
-      <span className="bonus">{ability.bonus ? '+' + fmt(ability.bonus) + ' б.' : ''}{ability.multiplier > 1 ? ' ×' + fmt(ability.multiplier) : ''}</span>
+      <span className="bonus">{ability.effect ? '+' + fmt(ability.effect.type === 'fixed_bonus' ? ability.effect.amount : ability.effect.amount * 100) + (ability.effect.type === 'fixed_bonus' ? ' б.' : '%') : (ability.bonus ? '+' + fmt(ability.bonus) + ' б.' : '') + (ability.multiplier > 1 ? ' ×' + fmt(ability.multiplier) : '')}</span>
       {ability.limit > 0 && <small> · до {ability.limit} раз</small>}
       {chosen && <p className="muted">Выбрано: {chosen}</p>}
       {select && !chosen && <button className="small-button" disabled={disabled} onClick={select}>Выбрать <ArrowUpRight size={14} /></button>}

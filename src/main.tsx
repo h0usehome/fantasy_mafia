@@ -5,7 +5,7 @@ import { act, api, imageSrc, loadHome, subscribe } from './api.ts';
 import type { Connection } from './api.ts';
 import type { Command } from '../server/game.ts';
 import { Avatar, Brand, Empty, Modal, SectionTitle, fmt, shortDate } from './common.tsx';
-import { stages } from './model.ts';
+import { defaultNotifications, stages } from './model.ts';
 import type { Admin, Home, LobbySummary, LobbyView } from './model.ts';
 import { Room } from './room.tsx';
 import '@fontsource-variable/manrope';
@@ -33,6 +33,7 @@ function App() {
   const [joining, setJoining] = useState<LobbySummary>();
   const [joinError, setJoinError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [actingUser, setActingUser] = useState('');
   const refreshNumber = useRef(0);
   const homeRef = useRef<Home | undefined>(undefined);
 
@@ -52,6 +53,7 @@ function App() {
     setVisited(true);
     setRoute({ page, lobby });
     setExtra(undefined);
+    setActingUser('');
     setRoomError('');
     window.scrollTo(0, 0);
   }
@@ -116,11 +118,15 @@ function App() {
   if (!home) return <div className="loading"><Brand />{loadError ? <><p role="alert">{loadError}</p><button className="primary" onClick={boot}>Повторить</button></>
     : <p>Подключаемся к турниру…</p>}</div>;
   const { me } = home;
-  const room = route.lobby ? home.rooms.find(item => item.lobby.id === route.lobby) ?? (me.admin && extra?.lobby.id === route.lobby ? extra : undefined) : undefined;
+  const room = route.lobby ? home.rooms.find(item => item.lobby.id === route.lobby) ?? (extra?.lobby.id === route.lobby ? extra : undefined) : undefined;
+  const roomActor = me.role === 'owner' && room?.tournament.test
+    ? room.people.find(person => person.test && person.id === actingUser) : undefined;
+  const roomMutation = (command: Command) => mutate(roomActor && ['pick', 'assign', 'confirm'].includes(command.type)
+    ? { ...command, actingUserId: roomActor.id } as Command : command);
   const active = home.rooms.filter(view => view.lobby.stage !== 'completed');
   const completed = home.rooms.filter(view => view.lobby.stage === 'completed');
   const openLobby = (item: LobbySummary) => {
-    if (item.joined || me.admin) go(route.page, item.id);
+    if (item.joined || item.spectator || me.role || me.manages?.includes(item.tournamentId) || home?.demo && me.admin) go(route.page, item.id);
     else { setJoinError(''); setJoining(item); }
   };
   return <div className="app-shell">
@@ -145,7 +151,12 @@ function App() {
       </header>
       <main className="page">
         {connection === 'offline' && <div className="offline-banner" role="status"><WifiOff size={17} /> Связь потеряна. Действия в драфте недоступны до восстановления.</div>}
-        {room && !roomError ? <Room key={room.lobby.id + '/' + me.id} view={room} me={me} mutate={mutate} online={connection === 'online'} back={() => go(route.page)} />
+        {room && !roomError ? <>{me.role === 'owner' && room.tournament.test && room.people.some(person => person.test) &&
+          <label className="field panel test-selector"><span>Ходить за тестового менеджера</span><select value={roomActor?.id ?? ''} onChange={event => setActingUser(event.target.value)}>
+            <option value="">Владелец · просмотр</option>{room.people.filter(person => person.test).map(person => <option key={person.id} value={person.id}>{person.name}</option>)}
+          </select></label>}
+          <Room key={room.lobby.id + '/' + (roomActor?.id ?? me.id)} view={room} me={roomActor ?? me} mutate={roomMutation}
+            online={connection === 'online'} back={() => go(route.page)} /></>
           : route.lobby ? <Empty text={roomError || 'Открываем лобби…'}><button className="secondary" onClick={() => go('my')}>Мои фэнтези</button></Empty>
           : <>
             {roomError && <p className="error" role="alert">{roomError}</p>}
@@ -159,7 +170,9 @@ function App() {
                 <div><Swords size={20} /><span>Активные фэнтези</span><strong>{active.length}</strong></div>
                 <div><Flag size={20} /><span>Завершено</span><strong>{completed.length}</strong></div>
                 <div><Trophy size={20} /><span>Первые места</span><strong>{completed.filter(view => view.publishedGames && view.standings.find(score => score.userId === me.id)?.place === 1).length}</strong></div>
-              </div></>}
+              </div>{!home.demo && <Preferences key={JSON.stringify(me.notifications)} me={me} save={mutate} />}
+              {!!completed.length && <><SectionTitle title="Завершённые фэнтези" /><div className="lobby-cards">{completed.map(view =>
+                <LobbyTile key={view.lobby.id} view={view} meId={me.id} open={() => go('profile', view.lobby.id)} />)}</div></>}</>}
             {route.page === 'admin' && (me.admin ? <Suspense fallback={<Empty text="Открываем админку…" />}><AdminPanel home={home} data={admin} refresh={refreshAdmin} mutate={mutate} openRoom={id => go('admin', id)} /></Suspense>
               : <Empty text="Для этого раздела нужны права администратора" />)}
           </>}
@@ -181,6 +194,28 @@ function App() {
     </Modal>}
   </div>;
 }
+function Preferences({ me, save }: { me: Home['me']; save: (command: Command) => Promise<unknown> }) {
+  const [values, setValues] = useState(me.notifications ?? defaultNotifications);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState('');
+  const labels = { new_tournament: 'Новые турниры', draft_turn: 'Мой ход в драфте', standings_update: 'Обновление таблицы', final_results: 'Итоги турнира' } as const;
+  async function run(command: Command, success: string) {
+    setBusy(true);
+    setMessage('');
+    try { await save(command); setMessage(success); }
+    catch (error) { setMessage((error as Error).message); }
+    finally { setBusy(false); }
+  }
+  return <section className="panel manage"><SectionTitle title="Уведомления Telegram" />
+    <form className="form" onSubmit={event => { event.preventDefault(); void run({ type: 'preferences', notifications: values }, 'Настройки сохранены'); }}>
+      {(Object.keys(labels) as (keyof typeof labels)[]).map(key => <label className="check" key={key}>
+        <input type="checkbox" checked={values[key]} onChange={event => setValues({ ...values, [key]: event.target.checked })} />{labels[key]}
+      </label>)}
+      <div className="button-row"><button className="primary" disabled={busy}>Сохранить настройки</button>
+        {me.role === 'owner' && <button className="secondary" type="button" disabled={busy} onClick={() => void run({ type: 'testNotice' }, 'Проверка поставлена в очередь')}>Проверить уведомление</button>}</div>
+      {message && <p role="status">{message}</p>}
+    </form></section>;
+}
 function MyFantasy({ active, meId, open, tour }: { active: LobbyView[]; meId: string; open: (id: string) => void; tour: () => void }) {
   const order = [...active].sort((a, b) => Number(myTurn(b, meId)) - Number(myTurn(a, meId)));
   return <><SectionTitle title="Мои фэнтези"><button className="secondary" onClick={tour}><LayoutGrid size={17} /> Все турниры</button></SectionTitle>
@@ -200,31 +235,42 @@ function LobbyTile({ view, meId, open }: { view: LobbyView; meId: string; open: 
   const { lobby, tournament } = view;
   const score = view.standings.find(row => row.userId === meId);
   const highlight = myTurn(view, meId);
-  return <article className="lobby-tile" style={{ backgroundImage: 'linear-gradient(90deg,#11111bee,#11111b55),url(' + imageSrc(tournament.cover || '/media/arena.webp') + ')' }}>
+  const confirmed = lobby.confirmed.includes(meId);
+  const team = lobby.picks.filter(pick => pick.userId === meId).map(pick => {
+    const player = view.players.find(item => item.slot === pick.itemId);
+    const skills = lobby.assignments[meId]?.[pick.itemId]?.map(id => view.abilities.find(item => item.id === id)?.name).filter(Boolean);
+    return { id: pick.itemId, name: player?.nickname, skills };
+  });
+  const action = highlight ? 'Перейти к пику' : lobby.stage === 'confirmation' && !confirmed ? 'Подтвердить состав' :
+    lobby.stage === 'playing' || lobby.stage === 'completed' ? 'Посмотреть таблицу' : 'Открыть лобби';
+  return <article className="lobby-tile"  style={{ backgroundImage: 'linear-gradient(90deg,#11111bee,#11111b55),url(' + imageSrc(tournament.cover || '/media/arena.webp') + ')' }}>
     <span className={'badge ' + (highlight ? 'highlight' : '')}>{highlight ? 'Ваш ход' : stages[lobby.stage]}</span>
     <h2>{tournament.name}</h2><p>{lobby.name}</p>
     <div className="tile-meta"><span><Users size={15} />{lobby.members.length}/{lobby.capacity}</span>
       {view.publishedGames > 0 && <span><Trophy size={15} />{score?.place} место · {fmt(score?.total ?? 0)} б.</span>}</div>
-    <button className={highlight ? 'primary' : 'secondary'} onClick={open}>{highlight ? 'Перейти к пику' : 'Открыть лобби'} <ArrowRight size={16} /></button>
+    {!!team.length && <ul className="tile-roster">{team.map(player => <li key={player.id}>{player.name}
+      {player.skills?.length ? <small>{player.skills.join(', ')}</small> : null}</li>)}</ul>}
+    <button className={highlight ? 'primary' : 'secondary'} onClick={open}>{action} <ArrowRight size={16} /></button>
   </article>;
 }
 function Tournaments({ home, open }: { home: Home; open: (item: LobbySummary) => void }) {
   const [filter, setFilter] = useState('all');
   const filters = [['all', 'Все'], ['upcoming', 'Предстоящие'], ['active', 'Активные'], ['completed', 'Завершённые']];
+  const manager = (id: string) => home.me.role || home.me.manages?.includes(id) || home.demo && home.me.admin;
   const shown = home.tournaments.filter(tournament => filter === 'all' || tournament.status === filter);
   return <><h1 className="page-title">Турниры</h1><div className="filters">{filters.map(([id, text]) => <button key={id} onClick={() => setFilter(id)} className={filter === id ? 'active' : ''}>{text}</button>)}</div>
     {!shown.length && <Empty text="В этой категории пока нет турниров" />}
     {shown.map(tournament => <article className="panel tournament-tile" key={tournament.id}>
       <div className="tournament-cover" style={{ backgroundImage: 'linear-gradient(90deg,#12121eeb,#12121e30),url(' + imageSrc(tournament.cover || '/media/arena.webp') + ')' }}>
-        <span className="badge">{filters.find(([id]) => id === tournament.status)?.[1]}</span><h2>{tournament.name}</h2><p>{tournament.description}</p>
-        <div className="arena-meta"><span><CalendarDays size={16} />{shortDate(tournament.start)} – {shortDate(tournament.end)}</span>
+        <span className="badge">{tournament.test ? 'Тестовый турнир' : tournament.draft ? 'Черновик' : filters.find(([id]) => id === tournament.status)?.[1]}</span><h2>{tournament.name}</h2><p>{tournament.description}</p>
+        <div className="arena-meta"><span><CalendarDays size={16} />{shortDate(tournament.start)}{tournament.start !== tournament.end && tournament.end ? ' – ' + shortDate(tournament.end) : ''}</span>
           <span><Users size={16} />{tournament.size} игроков</span></div>
       </div>
       <div className="tournament-lobbies">{home.lobbies.filter(lobby => lobby.tournamentId === tournament.id).map(lobby => <div key={lobby.id}>
         <div className="turn-icon">{lobby.stage === 'recruiting' ? <LockKeyhole size={17} /> : <Clock3 size={17} />}</div>
         <div><strong>{lobby.name}</strong><small>{stages[lobby.stage]} · {lobby.count}/{lobby.capacity}</small></div>
-        <button className="secondary" disabled={!lobby.joined && !home.me.admin && (lobby.stage !== 'recruiting' || lobby.count >= lobby.capacity)}
-          onClick={() => open(lobby)}>{lobby.joined || home.me.admin ? 'Открыть' : lobby.stage === 'recruiting' && lobby.count < lobby.capacity ? 'Вступить' : 'Набор закрыт'}
+        <button className="secondary" disabled={!lobby.joined && !manager(lobby.tournamentId) && !lobby.spectator && (lobby.stage !== 'recruiting' || lobby.count >= lobby.capacity)}
+          onClick={() => open(lobby)}>{lobby.joined || manager(lobby.tournamentId) ? 'Открыть' : lobby.spectator ? 'Смотреть' : !tournament.draft && lobby.stage === 'recruiting' && lobby.count < lobby.capacity ? 'Вступить' : 'Набор закрыт'}
           <ChevronRight size={16} /></button></div>)}
         {!home.lobbies.some(item => item.tournamentId === tournament.id) && <p className="muted">Лобби пока нет</p>}
       </div>

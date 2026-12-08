@@ -1,0 +1,121 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import test from 'node:test';
+import postgres from 'postgres';
+import { adminView, execute, homeView, parseCommand, viewLobby } from '../server/game.ts';
+import { postgresStore } from '../server/store.ts';
+import { playerSequence } from '../src/model.ts';
+import type { Result } from '../src/model.ts';
+import type { Command } from '../server/game.ts';
+
+const url = process.env.MAFIA_TEST_DATABASE_URL;
+test('PostgreSQL: два подключения, независимые драфты, публикации и права', { skip: !url }, async () => {
+  assert.ok(url && ['127.0.0.1', 'localhost'].includes(new URL(url).hostname), 'Используйте изолированный PostgreSQL на loopback');
+  const sql = postgres(url, { prepare: false });
+  const db = await postgresStore(url);
+  const second = await postgresStore(url);
+  const [owner, authId, ordinary, scoped] = Array.from({ length: 4 }, randomUUID);
+  const play = (id: string, command: Command, store = db) => store.write(state => {
+    const result = execute(state, state.people[id], parseCommand(command));
+    return { result, users: result.users };
+  }).then(({ result }) => {
+    if (result.error) throw result.error;
+    return result;
+  });
+
+  try {
+    await sql`insert into auth.users (id) values (${authId})`;
+    const seed = Date.now() % 100_000_000_000;
+    await sql`insert into fantasy_private.users (id, telegram_id, display_name, auth_user_id) values
+      (${owner}, ${seed}, 'Проверка: владелец', ${authId}),
+      (${ordinary}, ${seed + 1}, 'Проверка: участник', null),
+      (${scoped}, ${seed + 2}, 'Проверка: администратор турнира', null)`;
+    await sql`insert into fantasy_private.admins (user_id, role) values (${owner}, 'owner')`;
+    const run = (command: Command) => play(owner, command);
+    const name = 'Integration ' + randomUUID().slice(0, 8);
+    const ids: string[] = [];
+    for (let index = 1; index <= 10; index++) {
+      const { id } = await run({ type: 'savePlayer', player: { nickname: name + ' ' + index, image: '', note: '' } });
+      ids.push(id!);
+    }
+    const skill = await run({ type: 'saveAbility', ability: { name, image: '', description: '', condition: 'any', key: '', limit: 0,
+      bonus: 0, multiplier: 1, effect: { type: 'positive_metric_multiplier', metric: 'base_points', amount: 0.1234 } } });
+    const set = await run({ type: 'saveSkillSet', name, description: '', items: [{ abilityId: skill.id!, copies: 20 }] });
+    const template = { name, description: '', cover: '', start: '2026-12-08', end: '2026-12-09', games: 2, size: 10,
+      roster: ids.map(playerId => ({ playerId })), abilities: [], abilityCount: 2, roles: ['civilian'],
+      events: [], status: 'upcoming' as const, draft: false, skillSetIds: [set.id!] };
+    const { id: tournament } = await run({ type: 'saveTournament', tournament: { ...template, test: true } });
+    const { id: realTournament } = await run({ type: 'saveTournament', tournament: template });
+    assert.ok(tournament && realTournament);
+    await run({ type: 'assignAdmins', tournamentId: realTournament, users: [scoped] });
+    const [a,b,c] = await Promise.all([tournament, tournament, realTournament].map((tournamentId, index) =>
+      run({ type: 'createLobby', tournamentId, name: name + ' ' + index, password: 'local-game-password', capacity: 5, mode: 'exclusive',
+        teamSize: 2, abilityCount: 2, skillSetId: set.id, allowSpectators: true }).then(result => result.id!)));
+    const start = await db.read();
+    assert.equal(adminView(start, start.people[scoped]).tournaments.find(item => item.id === tournament), undefined);
+    assert.equal(homeView(start, start.people[ordinary], false).tournaments.find(item => item.id === tournament), undefined);
+    assert.throws(() => viewLobby(start, a, start.people[ordinary]), /Доступ/);
+    await assert.rejects(play(scoped, { type: 'testLobby', lobbyId: a, action: 'fill' }), /недоступен/);
+    await assert.rejects(run({ type: 'testLobby', lobbyId: c, action: 'fill' }), /владельцу/);
+    for (let index = 0; index < 5; index++) {
+      await assert.rejects(play(ordinary, { type: 'join', lobbyId: c, password: 'wrong' }), /Неверный пароль/);
+    }
+    await assert.rejects(play(ordinary, { type: 'join', lobbyId: c, password: 'local-game-password' }), /Слишком много/);
+    await run({ type: 'testLobby', lobbyId: a, action: 'fill' });
+    await run({ type: 'control', lobbyId: a, action: 'start' });
+    const active = (await db.read()).lobbies[a];
+    const manager = active.playerOrder[0];
+    const pick = { type: 'pick', lobbyId: a, itemId: ids[0], phase: 'draft', expectedTurn: active.turn,
+      requestId: randomUUID(), actingUserId: manager } as const;
+    await assert.rejects(run({ ...pick, actingUserId: active.playerOrder[1] }), /ход другого/);
+    await run({ type: 'control', lobbyId: a, action: 'pause' });
+    await assert.rejects(run(pick), /на паузе/);
+    await run({ type: 'control', lobbyId: a, action: 'resume' });
+    const competing = await Promise.allSettled([run(pick), play(owner, { ...pick, itemId: ids[1], requestId: randomUUID() }, second)]);
+    assert.equal(competing.filter(result => result.status === 'fulfilled').length, 1);
+    if (competing[0].status === 'fulfilled') assert.equal((await run(pick)).replayed, true);
+    await run({ type: 'testLobby', lobbyId: a, action: 'auto' });
+    await run({ type: 'testLobby', lobbyId: b, action: 'fill' });
+    await run({ type: 'control', lobbyId: b, action: 'start' });
+    await run({ type: 'testLobby', lobbyId: b, action: 'auto' });
+    const ready = await second.read();
+    for (const id of [a,b]) {
+      const room = ready.lobbies[id];
+      assert.deepEqual(room.picks.map(item => item.userId), playerSequence(room, 10));
+      assert.equal(new Set(room.abilityPicks.map(item => item.itemId)).size, 20);
+      assert.equal(room.confirmed.length, 5);
+      await run({ type: 'control', lobbyId: id, action: 'begin' });
+      await assert.rejects(run({ type: 'assign', lobbyId: id, assignments: {}, actingUserId: room.members[0] }), /заблокирован/);
+    }
+    const results: Result[] = [1,2].flatMap(game => ids.map(playerId => ({ game, playerId, role: 'civilian',
+      outcome: 'win', events: {}, base: 1.2345, judge: 1.38, additional: 1.88, penalty: 0.0001 })));
+    await run({ type: 'saveResults', tournamentId: tournament, rows: results as Extract<Command, { type: 'saveResults' }>['rows'] });
+    await run({ type: 'publish', tournamentId: tournament, games: [1] });
+    await run({ type: 'publish', tournamentId: tournament, games: [1] });
+    const partial = await second.read();
+    const publications = () => sql`select id, version, status from fantasy_private.result_publications where tournament_id = ${tournament} order by version`;
+    const [version1] = await publications();
+    assert.equal((await publications()).length, 1);
+    assert.equal(viewLobby(partial, a, partial.people[owner]).publishedGames, 1);
+    assert.equal(viewLobby(partial, a, partial.people[owner]).standings[0].total, 6.8381492);
+    await assert.rejects(sql`update fantasy_private.result_publications set is_final = true where id = ${version1.id}`, /immutable/);
+    await assert.rejects(sql`delete from fantasy_private.lobby_standings where publication_id = ${version1.id}`, /immutable/);
+    await run({ type: 'saveResults', tournamentId: tournament, rows: [{
+      ...results[0], disciplinary: ['отметка'], base: 2.2345,
+    }] });
+    await run({ type: 'publish', tournamentId: tournament, games: [1] });
+    await run({ type: 'publish', tournamentId: tournament, games: [2], final: true });
+    assert.equal((await publications()).length, 3);
+    await run({ type: 'testLobby', lobbyId: a, action: 'reset' });
+    const reset = await second.read();
+    assert.equal(reset.lobbies[a].picks.length, 0);
+    assert.equal(reset.lobbies[b].picks.length, 10);
+    assert.equal(viewLobby(reset, b, reset.people[owner]).publishedGames, 2);
+    assert.equal(reset.results[tournament].length, 20);
+    assert.equal(reset.outbox.filter(item => item.tournamentId === tournament).length, 0);
+    const [signal] = await sql`select user_id from public.fantasy_signals where user_id = ${authId}`;
+    assert.equal(signal.user_id, authId);
+  } finally {
+    await Promise.all([db.close(), second.close(), sql.end()]);
+  }
+});
