@@ -1,0 +1,128 @@
+import type { Home } from './model.ts';
+import type { Command } from '../server/game.ts';
+
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) { super(message); this.status = status; }
+}
+export async function api<T>(path: string, body?: unknown): Promise<T> {
+  const user = sessionStorage.getItem('mf-demo-user');
+  const headers: Record<string, string> = {};
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (user) headers['X-Demo-User'] = user;
+  const response = await fetch('/api/' + path, { method: body === undefined ? 'GET' : 'POST', headers,
+    body: body === undefined ? undefined : JSON.stringify(body), cache: 'no-store', signal: AbortSignal.timeout(10000) })
+    .catch(() => { throw new ApiError(0, 'Не удалось связаться с сервером. Проверьте соединение'); });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) throw new ApiError(response.status, data?.error ?? 'Не удалось связаться с сервером');
+  return data;
+}
+export const act = (command: Command) => api<{ id?: string; replayed?: boolean }>('actions', command);
+
+type TelegramApp = { initData: string; ready(): void; expand(): void };
+let telegramLoader: Promise<TelegramApp | undefined> | undefined;
+function telegramApp() { return (window as Window & { Telegram?: { WebApp?: TelegramApp } }).Telegram?.WebApp; }
+function loadTelegram() {
+  if (telegramApp()) return Promise.resolve(telegramApp());
+  telegramLoader ??= new Promise(resolve => {
+    const script = document.createElement('script');
+    script.src = 'https://telegram.org/js/telegram-web-app.js';
+    script.onload = () => resolve(telegramApp());
+    script.onerror = () => resolve(undefined);
+    document.head.append(script);
+  });
+  return telegramLoader;
+}
+let pendingLogin: Promise<Home> | undefined;
+let initializedMiniApp = false;
+function readyMiniApp(telegram?: TelegramApp) {
+  if (!telegram || initializedMiniApp) return;
+  initializedMiniApp = true;
+  telegram.ready();
+  telegram.expand();
+}
+export async function loadHome(): Promise<Home> {
+  try {
+    const home = await api<Home>('home');
+    if (!home.demo && !initializedMiniApp) void loadTelegram().then(readyMiniApp);
+    return home;
+  }
+  catch (error) {
+    if (!(error instanceof ApiError) || error.status !== 401) throw error;
+    pendingLogin ??= (async () => {
+      const telegram = await loadTelegram();
+      if (!telegram?.initData) throw error;
+      await api('session', { initData: telegram.initData });
+      readyMiniApp(telegram);
+      return api<Home>('home');
+    })().finally(() => { pendingLogin = undefined; });
+    return pendingLogin;
+  }
+}
+export type Connection = 'connecting' | 'online' | 'offline';
+export function subscribe(home: Home, connected: (value: Connection) => void, refresh: () => Promise<void>) {
+  let disposed = false;
+  let transportReady = false;
+  const sync = async () => {
+    try {
+      await refresh();
+      if (!disposed && transportReady && navigator.onLine) connected('online');
+    } catch {
+      if (!disposed) connected('offline');
+    }
+  };
+  const onConnect = () => { transportReady = true; if (!disposed) void sync(); };
+  const offline = () => { if (!disposed) connected('offline'); };
+  const disconnected = () => { transportReady = false; offline(); };
+  let close: () => void;
+  let reconnect = () => { void sync(); };
+  if (home.demo) {
+    let events: EventSource;
+    const connect = () => {
+      events?.close();
+      transportReady = false;
+      events = new EventSource('/api/events?demoUser=' + encodeURIComponent(home.me.id));
+      events.addEventListener('ready', onConnect);
+      events.addEventListener('change', () => { void sync(); });
+      events.onerror = disconnected;
+    };
+    reconnect = connect;
+    connect();
+    close = () => events.close();
+  } else if (home.realtime) {
+    let cleanup: (() => void) | undefined;
+    const account = home.realtime;
+    void import('./realtime.ts').then(({ realtime }) => {
+      if (!disposed) cleanup = realtime(account, home.me.id, onConnect, disconnected, sync);
+    }).catch(() => { if (!disposed) offline(); });
+    close = () => cleanup?.();
+  } else close = () => {};
+  const wake = () => { if (!document.hidden) void sync(); };
+  window.addEventListener('online', reconnect);
+  window.addEventListener('offline', offline);
+  document.addEventListener('visibilitychange', wake);
+  return () => {
+    disposed = true;
+    close();
+    window.removeEventListener('online', reconnect);
+    window.removeEventListener('offline', offline);
+    document.removeEventListener('visibilitychange', wake);
+  };
+}
+
+export async function uploadImage(file: File) {
+  if (file.size > 3 * 1024 * 1024) throw new Error('Размер изображения должен быть до 3 МБ');
+  const content = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(',')[1]);
+    reader.onerror = () => reject(new Error('Не удалось прочитать файл'));
+    reader.readAsDataURL(file);
+  });
+  return (await api<{ image: string }>('images', { content })).image;
+}
+
+
+export function imageSrc(path: string) {
+  const demoUser = sessionStorage.getItem('mf-demo-user');
+  return demoUser && path.startsWith('/uploads/') ? path + '?demoUser=' + encodeURIComponent(demoUser) : path;
+}
