@@ -18,7 +18,7 @@ const actions: Record<string, string> = { savePlayer: 'Игрок сохранё
   saveTournament: 'Турнир сохранён', createLobby: 'Лобби создано', member: 'Участники изменены', start: 'Драфт запущен',
   pause: 'Драфт приостановлен', resume: 'Драфт продолжен', undo: 'Пик отменён', reopen: 'Составы открыты',
   begin: 'Турнир запущен', complete: 'Лобби завершено', saveResults: 'Результаты сохранены', publish: 'Результаты опубликованы',
-  adjust: 'Баллы скорректированы', replace: 'Игрок заменён' };
+  adjust: 'Баллы скорректированы', replace: 'Игрок заменён', leave: 'Участник вышел из лобби', autoStart: 'Драфт начался по готовности' };
 
 function text(data: FormData, key: string) { return String(data.get(key) ?? ''); }
 function ImageInput({ label, value, change }: { label: string; value: string; change: (value: string) => void }) {
@@ -406,7 +406,8 @@ function ManageLobby({ id, data, home, save, openRoom }: { id: string; data: Adm
         <button className="secondary" disabled={busy}>Сохранить настройки</button></form>
       </details>}
     <div className="admin-list">{people.map(person => <div key={person.id}><strong>{person.name}</strong>
-      <span>{lobby.confirmed.includes(person.id) ? 'Состав подтверждён' : ''}</span></div>)}</div>
+      <span>{lobby.stage === 'recruiting' ? (lobby.ready?.includes(person.id) ? 'Готов' : 'Ожидаем')
+        : lobby.confirmed.includes(person.id) ? 'Состав подтверждён' : ''}</span></div>)}</div>
     {lobby.stage === 'recruiting' && <form className="form form-row" onSubmit={event => {
       event.preventDefault(); const data = new FormData(event.currentTarget);
       void run({ type: 'member', lobbyId: id, add: text(data, 'add') || undefined, remove: text(data, 'remove') || undefined });

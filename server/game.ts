@@ -62,6 +62,8 @@ export function previewResults(state: State, me: Person, value: unknown) {
 }
 const commandSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('join'), ...room, password: z.string().max(100) }),
+  z.object({ type: z.literal('leave'), ...room }),
+  z.object({ type: z.literal('setReady'), ...room, ready: z.boolean() }),
   z.object({ type: z.literal('pick'), ...room, itemId: id, expectedTurn: z.int().min(0), phase: z.enum(['draft', 'abilities']), requestId: z.uuid(), actingUserId: id.optional() }),
   z.object({ type: z.literal('assign'), ...room, assignments: z.record(id, z.array(id).max(4)), confirm: z.boolean().optional(), actingUserId: id.optional() }),
   z.object({ type: z.literal('confirm'), ...room, actingUserId: id.optional() }),
@@ -128,6 +130,10 @@ function visibleTournament(state: State, tournament: Tournament, me: Person) {
 function canSpectate(lobby: Lobby) {
   return lobby.allowSpectators && ['playing', 'completed'].includes(lobby.stage);
 }
+function acceptsMembers(state: State, lobby: Lobby) {
+  return lobby.stage === 'recruiting' && lobby.members.length < lobby.capacity
+    && (!state.relational || Boolean(lobby.inviteActive && (!lobby.inviteExpires || Date.parse(lobby.inviteExpires) > Date.now())));
+}
 export function viewLobby(state: State, lobbyId: string, me: Person): LobbyView {
   const original = getLobby(state, lobbyId);
   const tournament = getTournament(state, original.tournamentId);
@@ -149,6 +155,7 @@ export function viewLobby(state: State, lobbyId: string, me: Person): LobbyView 
   if (!visible && !manager) delete lobby.slots;
   if (spectator) {
     lobby.paused = false;
+    delete lobby.ready;
     lobby.turn = 0;
     lobby.abilityOrder = [];
     lobby.abilityPicks = [];
@@ -165,10 +172,12 @@ export function homeView(state: State, me: Person, demo: boolean): Home {
   return { me: { ...publicPerson(me), admin: me.admin, role: me.role, manages: me.manages, username: me.username, notifications: me.notifications }, demo,
     people: demo ? Object.values(state.people).map(person => ({ ...publicPerson(person), admin: person.admin })) : [],
     tournaments: tournaments.map(summary),
-    lobbies: lobbies.map(({ id, tournamentId, name, capacity, mode, stage, members, allowSpectators }) => ({
-      id, tournamentId, name, capacity, mode, stage, count: members.length, joined: members.includes(me.id),
-      spectator: Boolean(allowSpectators && ['playing', 'completed'].includes(stage)),
-    })),
+    lobbies: lobbies.map(lobby => {
+      const { id, tournamentId, name, capacity, mode, stage, members } = lobby;
+      const joined = members.includes(me.id);
+      return { id, tournamentId, name, capacity, mode, stage, count: members.length, joined,
+        canJoin: !joined && acceptsMembers(state, lobby), spectator: Boolean(canSpectate(lobby)) };
+    }),
     rooms: lobbies.filter(lobby => lobby.members.includes(me.id)).map(lobby => viewLobby(state, lobby.id, me)) };
 }
 export function adminView(state: State, me: Person): Admin {
@@ -219,6 +228,21 @@ function notifyTurn(state: State, lobby: Lobby, tournament: Tournament) {
   if (userId && !lobby.paused) queue(state, tournament, 'draft_turn',
     lobby.stage === 'draft' ? 'Ваш ход в драфте игроков' : 'Ваш ход в драфте способностей', [userId], String(lobby.turn), lobby);
 }
+function startPlayerDraft(state: State, lobby: Lobby, tournament: Tournament) {
+  requireGame(lobby.stage === 'recruiting' && lobby.members.length >= 2, 'Для старта нужны минимум два участника');
+  requireGame(tournament.status !== 'completed', 'Турнир уже завершён');
+  requireGame(!tournament.draft || tournament.test, 'Сначала откройте регистрацию');
+  const teamSize = lobby.teamSize ?? Math.floor(tournament.size / lobby.members.length);
+  const requiredSlots = teamSize * (lobby.abilityCount ?? tournament.abilityCount)
+    * (lobby.mode === 'exclusive' ? lobby.members.length : 1);
+  requireGame(teamSize > 0 && teamSize * lobby.members.length <= tournament.size
+    && (lobby.slots ?? tournament.abilities).length >= requiredSlots,
+    'Увеличьте пул способностей или измените количество способностей в составе');
+  lobby.playerOrder = shuffle(lobby.members);
+  lobby.stage = 'draft';
+  tell(state, lobby, 'Начался драфт игроков');
+  notifyTurn(state, lobby, tournament);
+}
 function afterPlayers(state: State, lobby: Lobby, tournament: Tournament) {
   lobby.stage = (lobby.abilityCount ?? tournament.abilityCount) ? 'abilities' : 'confirmation';
   if (lobby.stage === 'abilities') {
@@ -268,6 +292,9 @@ function configureLobby(state: State, lobby: State['lobbies'][string], tournamen
   requireGame(capacity >= lobby.members.length && teamSize > 0 && capacity * teamSize <= tournament.size
     && slots.length >= capacity * teamSize * count, 'Для заданных размеров не хватает игроков или копий способностей');
   requireGame(tournament.test || slots.every(slot => !slot.effect?.testOnly), 'Выберите набор для реального турнира');
+  if (capacity !== lobby.capacity || teamSize !== lobby.teamSize || count !== lobby.abilityCount || set.id !== lobby.skillSetId) {
+    lobby.ready = [];
+  }
   Object.assign(lobby, { name: options.name ?? lobby.name, capacity, teamSize, abilityCount: count,
     skillSetId: set.id, slots, allowSpectators: options.allowSpectators ?? lobby.allowSpectators, allowReassignment: true });
 }
@@ -284,7 +311,7 @@ function testLobby(state: State, actor: Person, lobby: Lobby, tournament: Tourna
   if (action === 'reset') {
     requireGame(lobby.members.every(id => state.people[id].test), 'Сброс доступен для лобби с тестовыми участниками');
     Object.assign(lobby, { stage: 'recruiting', paused: false, playerOrder: [], abilityOrder: [], picks: [], abilityPicks: [],
-      assignments: {}, confirmed: [], revealed: false, turn: lobby.turn + 1, resetAt: new Date().toISOString() });
+      assignments: {}, confirmed: [], ready: [], revealed: false, turn: lobby.turn + 1, resetAt: new Date().toISOString() });
     tournament.status = Object.values(state.lobbies).some(item => item.tournamentId === tournament.id && item.stage === 'playing') ? 'active' : 'upcoming';
   }
   if (action === 'auto') {
@@ -323,7 +350,7 @@ export function execute(state: State, user: Person, command: Command): Effect {
   const { type } = command;
   const actor = user;
   requireGame(!actor.blocked && !actor.test, 'Доступ закрыт', 403);
-  const ordinary = type === 'join' || type === 'pick' || type === 'assign' || type === 'confirm';
+  const ordinary = type === 'join' || type === 'leave' || type === 'setReady' || type === 'pick' || type === 'assign' || type === 'confirm';
   const lobby = 'lobbyId' in command ? getLobby(state, command.lobbyId) : undefined;
   const scope = lobby?.tournamentId ?? ('tournamentId' in command ? command.tournamentId : type === 'saveTournament' ? command.tournament.id : undefined);
   const context = scope ? getTournament(state, scope) : undefined;
@@ -346,8 +373,7 @@ export function execute(state: State, user: Person, command: Command): Effect {
   }
   if (type === 'join' && lobby) {
     if (lobby.members.includes(user.id)) return noChange;
-    requireGame(lobby.stage === 'recruiting' && lobby.members.length < lobby.capacity
-      && (!state.relational || (lobby.inviteActive && (!lobby.inviteExpires || Date.parse(lobby.inviteExpires) > Date.now()))), 'Набор в это лобби закрыт');
+    requireGame(acceptsMembers(state, lobby), 'Набор в это лобби закрыт');
     const key = user.id + '/' + lobby.id;
     const now = Date.now();
     const attempts = (state.attempts[key] ?? []).filter(time => now - time < 15 * 60_000);
@@ -359,6 +385,31 @@ export function execute(state: State, user: Person, command: Command): Effect {
     delete state.attempts[key];
     lobby.members.push(user.id);
     return { users: catalogUsers(state) };
+  }
+  if (type === 'leave' && lobby) {
+    if (!lobby.members.includes(actor.id)) return noChange;
+    requireGame(lobby.stage === 'recruiting', 'Выйти из лобби можно до начала драфта');
+    lobby.members = lobby.members.filter(id => id !== actor.id);
+    lobby.ready = (lobby.ready ?? []).filter(id => id !== actor.id);
+    state.audit.push({ action: 'leave', time: new Date().toISOString(), actor: actor.name,
+      actorId: actor.id, tournamentId: lobby.tournamentId, lobbyId: lobby.id, detail: lobby.name });
+    return { users: catalogUsers(state) };
+  }
+  if (type === 'setReady' && lobby && context) {
+    requireGame(lobby.members.includes(actor.id), 'Сначала вступите в лобби', 403);
+    const previous = lobby.ready ?? [];
+    if (previous.includes(actor.id) === command.ready) return noChange;
+    requireGame(lobby.stage === 'recruiting', 'Драфт уже начался');
+    const ready = command.ready ? [...previous, actor.id] : previous.filter(id => id !== actor.id);
+    const everyoneReady = lobby.members.length === lobby.capacity
+      && lobby.members.every(id => ready.includes(id) && !state.people[id]?.blocked);
+    if (everyoneReady) {
+      startPlayerDraft(state, lobby, context);
+      state.audit.push({ action: 'autoStart', time: new Date().toISOString(), actor: actor.name,
+        actorId: actor.id, tournamentId: lobby.tournamentId, lobbyId: lobby.id, detail: lobby.name });
+    }
+    lobby.ready = ready;
+    return { users: everyoneReady ? catalogUsers(state) : roomUsers(state, lobby) };
   }
 
   if (lobby && ordinary) {
@@ -536,25 +587,14 @@ export function execute(state: State, user: Person, command: Command): Effect {
       next.push(command.add);
     }
     lobby.members = next;
+    if (command.remove) lobby.ready = (lobby.ready ?? []).filter(id => id !== command.remove);
     detail += ' / ' + [command.remove && 'исключён ' + state.people[command.remove].name, command.add && 'добавлен ' + state.people[command.add].name].filter(Boolean).join(', ');
   }
   if (type === 'control' && lobby) {
     const tournament = getTournament(state, lobby.tournamentId);
     const { action } = command;
     const wasStage = lobby.stage;
-    if (action === 'start') {
-      requireGame(lobby.stage === 'recruiting' && lobby.members.length >= 2, 'Для старта нужны минимум два участника');
-      requireGame(!tournament.draft || tournament.test, 'Сначала откройте регистрацию');
-      const teamSize = lobby.teamSize ?? Math.floor(tournament.size / lobby.members.length);
-      const slots = teamSize * (lobby.abilityCount ?? tournament.abilityCount);
-      requireGame(teamSize > 0 && teamSize * lobby.members.length <= tournament.size
-        && (lobby.slots ?? tournament.abilities).length >= slots * (lobby.mode === 'exclusive' ? lobby.members.length : 1),
-        'Увеличьте пул способностей или измените количество способностей в составе');
-      lobby.playerOrder = shuffle(lobby.members);
-      lobby.stage = 'draft';
-      tell(state, lobby, 'Начался драфт игроков');
-      notifyTurn(state, lobby, tournament);
-    }
+    if (action === 'start') startPlayerDraft(state, lobby, tournament);
     if (action === 'pause' || action === 'resume') {
       requireGame(lobby.stage === 'draft' || (lobby.stage === 'abilities' && lobby.mode === 'exclusive'), 'В лобби нет активного драфта');
       requireGame(lobby.paused !== (action === 'pause'), 'Статус уже установлен');

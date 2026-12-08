@@ -18,7 +18,7 @@ export async function createPoster(view: LobbyView, userId: string) {
   canvas.height = 330 + Math.ceil(team.length / columns) * 462;
   const context = canvas.getContext('2d');
   if (!context) throw new Error('Браузер не поддерживает создание постера');
-  context.fillStyle = '#101019';
+  context.fillStyle = '#141013';
   context.fillRect(0, 0, canvas.width, canvas.height);
   const cover = await loadImage(tournament.cover);
   if (cover) {
@@ -26,10 +26,10 @@ export async function createPoster(view: LobbyView, userId: string) {
     context.drawImage(cover, 0, 0, 1080, 270);
     context.globalAlpha = 1;
   }
-  context.fillStyle = '#ff9aa4';
+  context.fillStyle = '#f1a1a4';
   context.font = 'bold 28px system-ui';
   context.fillText('MAFIA / FANTASY', 52, 62);
-  context.fillStyle = '#f7f4ff';
+  context.fillStyle = '#f6efed';
   context.font = 'bold 54px system-ui';
   context.fillText(tournament.name, 52, 142, 970);
   context.font = '28px system-ui';
@@ -41,17 +41,17 @@ export async function createPoster(view: LobbyView, userId: string) {
     const x = 50 + (i % columns) * (width + 16);
     const y = 254 + Math.floor(i / columns) * 462;
     const photo = photos[i];
-    context.fillStyle = '#211b36';
+    context.fillStyle = '#2a2024';
     context.fillRect(x, y, width, 444);
     if (photo) {
       const scale = Math.max(width / photo.width, 270 / photo.height);
       const sw = width / scale, sh = 270 / scale;
       context.drawImage(photo, (photo.width - sw) / 2, (photo.height - sh) / 2, sw, sh, x, y, width, 270);
     }
-    context.fillStyle = '#f7f4ff';
+    context.fillStyle = '#f6efed';
     context.font = 'bold 32px system-ui';
     context.fillText(player.nickname, x + 16, y + 308, width - 32);
-    context.fillStyle = '#ffd4da';
+    context.fillStyle = '#f2cccc';
     context.font = '20px system-ui';
     const names = (lobby.assignments[userId]?.[player.slot] ?? []).map(id => abilities.find(item => item.id === id)?.name).filter(Boolean);
     names.forEach((name, j) => context.fillText(name!, x + 16, y + 343 + j * 26, width - 32));

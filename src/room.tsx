@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, CalendarDays, Check, ChevronRight, Clock3, Download, ListOrdered, Medal, Pause, Search, Share2, Swords, Trophy, Users, Zap } from 'lucide-react';
+import { ArrowLeft, ArrowRight, CalendarDays, Check, ChevronRight, Clock3, Download, ListOrdered, LogOut, Medal, Pause, Search, Share2, Swords, Trophy, Users, Zap } from 'lucide-react';
 import { abilitySequence, playerSequence, stages } from './model.ts';
 import type { Assignment, LobbyView, Person, TournamentPlayer } from './model.ts';
 import type { Command } from '../server/game.ts';
@@ -10,8 +10,8 @@ import { createPoster } from './poster.ts';
 type Mutate = (command: Command) => Promise<unknown>;
 type RoomTab = 'game' | 'team' | 'standings' | 'history' | 'teams';
 
-export function Room({ view, me, mutate, online, back }: {
-  view: LobbyView; me: Person; mutate: Mutate; online: boolean; back: () => void;
+export function Room({ view, me, mutate, online, back, onLeave }: {
+  view: LobbyView; me: Person; mutate: Mutate; online: boolean; back: () => void; onLeave: () => void;
 }) {
   const [tab, setTab] = useState<RoomTab>('game');
   const { lobby, tournament } = view;
@@ -24,7 +24,7 @@ export function Room({ view, me, mutate, online, back }: {
   const panel = tab === 'game' && playing ? 'standings' : tab;
   return <>
     <button className="crumb" onClick={back}><ArrowLeft size={14} /> Мои фэнтези <ChevronRight size={13} /><span>{lobby.name}</span></button>
-    <header className="arena" style={{ backgroundImage: 'linear-gradient(90deg,#10101cf2 0%,#11102385 49%,#10101c24 100%), url(' + imageSrc(tournament.cover || '/media/arena.webp') + ')' }}>
+    <header className="arena" style={{ backgroundImage: 'var(--arena-veil), url(' + JSON.stringify(imageSrc(tournament.cover || '/media/arena.webp')) + ')' }}>
       <div className="arena-content">
         <div className={'hero-status ' + (lobby.paused ? 'paused' : '')}><span />{lobby.paused ? 'Драфт на паузе' : stages[lobby.stage]}</div>
         <h1>{tournament.name}</h1>
@@ -41,13 +41,54 @@ export function Room({ view, me, mutate, online, back }: {
     {panel === 'game' && isLineup && (member
       ? <Lineup key={JSON.stringify(lobby.assignments[me.id])} view={view} me={me} mutate={mutate} online={online} />
       : <LobbyTeams view={view} />)}
-    {panel === 'game' && lobby.stage === 'recruiting' && <section><SectionTitle title="Участники лобби" detail="Драфт начнётся по команде администратора." />
-      <LobbyTeams view={view} /></section>}
+    {panel === 'game' && lobby.stage === 'recruiting' && <LobbyCheckIn view={view} me={me}
+      member={member && !me.test} mutate={mutate} online={online} onLeave={onLeave} />}
     {panel === 'team' && <Team view={view} me={me} edit={isLineup ? () => setTab('game') : undefined} />}
     {panel === 'standings' && <Standings view={view} me={me} />}
     {panel === 'history' && !view.spectator && <History view={view} />}
     {panel === 'teams' && <LobbyTeams view={view} />}
   </>;
+}
+function LobbyCheckIn({ view, me, member, mutate, online, onLeave }: {
+  view: LobbyView; me: Person; member: boolean; mutate: Mutate; online: boolean; onLeave: () => void;
+}) {
+  const { lobby } = view;
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [confirmLeave, setConfirmLeave] = useState(false);
+  const ready = lobby.ready ?? [];
+  const checkedIn = ready.includes(me.id);
+  async function act(command: Command) {
+    setError('');
+    setBusy(true);
+    try {
+      await mutate(command);
+      if (command.type === 'leave') onLeave();
+    } catch (error) { setError((error as Error).message); }
+    finally { setBusy(false); }
+  }
+  return <section className="check-in">
+    <SectionTitle title="Участники лобби" detail="Когда все места заняты и участники готовы, драфт начнётся автоматически.">
+      <span className="badge" role="status">Готовы {ready.length} из {lobby.capacity}</span>
+    </SectionTitle>
+    {member && <div className="check-in-actions">
+      <button className={checkedIn ? 'secondary' : 'primary'} aria-pressed={checkedIn}
+        disabled={busy || !online} onClick={() => void act({ type: 'setReady', lobbyId: lobby.id, ready: !checkedIn })}>
+        <Check size={17} />{checkedIn ? 'Снять готовность' : 'Готов'}
+      </button>
+      <button className="secondary leave-lobby" disabled={busy || !online}
+        onClick={() => { setError(''); setConfirmLeave(true); }}><LogOut size={16} />Выйти из лобби</button>
+    </div>}
+    {error && !confirmLeave && <p className="error" role="alert">{error}</p>}
+    <LobbyTeams view={view} />
+    {confirmLeave && <Modal title="Выйти из лобби?" close={() => setConfirmLeave(false)}>
+      <p>Твоё место освободится. Вступить снова можно, пока идёт набор.</p>
+      {error && <p className="error" role="alert">{error}</p>}
+      <div className="button-row"><button className="secondary" onClick={() => setConfirmLeave(false)}>Остаться</button>
+        <button className="primary" disabled={busy || !online}
+          onClick={() => void act({ type: 'leave', lobbyId: lobby.id })}>Выйти</button></div>
+    </Modal>}
+  </section>;
 }
 
 function Draft({ view, me, current, online, mutate }: {
@@ -159,19 +200,22 @@ function PlayerCard({ player, chosen, enabled, select }: { player: TournamentPla
 }
 function LobbyTeams({ view, current }: { view: LobbyView; current?: string }) {
   const { lobby, people, players, tournament } = view;
+  const recruiting = lobby.stage === 'recruiting';
   const order = lobby.playerOrder.length ? lobby.playerOrder : lobby.members;
-  return <div className="panel team-feed"><h3><Users size={18} /> Составы команд</h3>
+  return <div className="panel team-feed">{!recruiting && <h3><Users size={18} /> Составы команд</h3>}
     {!order.length && <p className="muted">В лобби пока нет участников.</p>}
     {order.map(id => {
       const team = lobby.picks.filter(pick => pick.userId === id).map(pick => players.find(player => player.slot === pick.itemId));
       return <div className={'feed-row ' + (id === current ? 'active' : '')} key={id}>
         <Avatar person={people.find(person => person.id === id)} index={lobby.members.indexOf(id)} />
         <div><strong>{personName(people, id)}{id === current && <span className="inline-status">Выбирает</span>}</strong>
-          <small>{team.length ? team.map(player => {
+          {!recruiting && <small>{team.length ? team.map(player => {
             const skills = (lobby.assignments[id]?.[player?.slot ?? ''] ?? []).map(slot => view.abilities.find(ability => ability.id === slot)?.name).filter(Boolean);
             return player?.nickname + (skills.length ? ' (' + skills.join(', ') + ')' : '');
-          }).join(' · ') : '—'}</small></div>
-        <span className="team-count">{team.length}/{(lobby.teamSize ?? Math.floor(tournament.size / order.length))}</span>
+          }).join(' · ') : '—'}</small>}</div>
+        {recruiting ? (lobby.ready?.includes(id) ? <span className="ready-state"><Check size={14} /> Готов</span>
+          : <span className="team-count">Ожидаем</span>)
+          : <span className="team-count">{team.length}/{(lobby.teamSize ?? Math.floor(tournament.size / order.length))}</span>}
       </div>;
     })}
   </div>;

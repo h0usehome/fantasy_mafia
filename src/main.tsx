@@ -126,8 +126,10 @@ function App() {
   const active = home.rooms.filter(view => view.lobby.stage !== 'completed');
   const completed = home.rooms.filter(view => view.lobby.stage === 'completed');
   const openLobby = (item: LobbySummary) => {
-    if (item.joined || item.spectator || me.role || me.manages?.includes(item.tournamentId) || home?.demo && me.admin) go(route.page, item.id);
-    else { setJoinError(''); setJoining(item); }
+    if (item.canJoin) {
+      setJoinError('');
+      setJoining(item);
+    } else go(route.page, item.id);
   };
   return <div className="app-shell">
     <aside className="sidebar">
@@ -156,7 +158,7 @@ function App() {
             <option value="">Владелец · просмотр</option>{room.people.filter(person => person.test).map(person => <option key={person.id} value={person.id}>{person.name}</option>)}
           </select></label>}
           <Room key={room.lobby.id + '/' + (roomActor?.id ?? me.id)} view={room} me={roomActor ?? me} mutate={roomMutation}
-            online={connection === 'online'} back={() => go(route.page)} /></>
+            online={connection === 'online'} back={() => go(route.page)} onLeave={() => go('my')} /></>
           : route.lobby ? <Empty text={roomError || 'Открываем лобби…'}><button className="secondary" onClick={() => go('my')}>Мои фэнтези</button></Empty>
           : <>
             {roomError && <p className="error" role="alert">{roomError}</p>}
@@ -243,7 +245,7 @@ function LobbyTile({ view, meId, open }: { view: LobbyView; meId: string; open: 
   });
   const action = highlight ? 'Перейти к пику' : lobby.stage === 'confirmation' && !confirmed ? 'Подтвердить состав' :
     lobby.stage === 'playing' || lobby.stage === 'completed' ? 'Посмотреть таблицу' : 'Открыть лобби';
-  return <article className="lobby-tile"  style={{ backgroundImage: 'linear-gradient(90deg,#11111bee,#11111b55),url(' + imageSrc(tournament.cover || '/media/arena.webp') + ')' }}>
+  return <article className="lobby-tile" style={{ backgroundImage: 'var(--card-veil), url(' + JSON.stringify(imageSrc(tournament.cover || '/media/arena.webp')) + ')' }}>
     <span className={'badge ' + (highlight ? 'highlight' : '')}>{highlight ? 'Ваш ход' : stages[lobby.stage]}</span>
     <h2>{tournament.name}</h2><p>{lobby.name}</p>
     <div className="tile-meta"><span><Users size={15} />{lobby.members.length}/{lobby.capacity}</span>
@@ -261,7 +263,7 @@ function Tournaments({ home, open }: { home: Home; open: (item: LobbySummary) =>
   return <><h1 className="page-title">Турниры</h1><div className="filters">{filters.map(([id, text]) => <button key={id} onClick={() => setFilter(id)} className={filter === id ? 'active' : ''}>{text}</button>)}</div>
     {!shown.length && <Empty text="В этой категории пока нет турниров" />}
     {shown.map(tournament => <article className="panel tournament-tile" key={tournament.id}>
-      <div className="tournament-cover" style={{ backgroundImage: 'linear-gradient(90deg,#12121eeb,#12121e30),url(' + imageSrc(tournament.cover || '/media/arena.webp') + ')' }}>
+      <div className="tournament-cover" style={{ backgroundImage: 'var(--card-veil), url(' + JSON.stringify(imageSrc(tournament.cover || '/media/arena.webp')) + ')' }}>
         <span className="badge">{tournament.test ? 'Тестовый турнир' : tournament.draft ? 'Черновик' : filters.find(([id]) => id === tournament.status)?.[1]}</span><h2>{tournament.name}</h2><p>{tournament.description}</p>
         <div className="arena-meta"><span><CalendarDays size={16} />{shortDate(tournament.start)}{tournament.start !== tournament.end && tournament.end ? ' – ' + shortDate(tournament.end) : ''}</span>
           <span><Users size={16} />{tournament.size} игроков</span></div>
@@ -269,8 +271,8 @@ function Tournaments({ home, open }: { home: Home; open: (item: LobbySummary) =>
       <div className="tournament-lobbies">{home.lobbies.filter(lobby => lobby.tournamentId === tournament.id).map(lobby => <div key={lobby.id}>
         <div className="turn-icon">{lobby.stage === 'recruiting' ? <LockKeyhole size={17} /> : <Clock3 size={17} />}</div>
         <div><strong>{lobby.name}</strong><small>{stages[lobby.stage]} · {lobby.count}/{lobby.capacity}</small></div>
-        <button className="secondary" disabled={!lobby.joined && !manager(lobby.tournamentId) && !lobby.spectator && (lobby.stage !== 'recruiting' || lobby.count >= lobby.capacity)}
-          onClick={() => open(lobby)}>{lobby.joined || manager(lobby.tournamentId) ? 'Открыть' : lobby.spectator ? 'Смотреть' : !tournament.draft && lobby.stage === 'recruiting' && lobby.count < lobby.capacity ? 'Вступить' : 'Набор закрыт'}
+        <button className="secondary" disabled={!lobby.canJoin && !lobby.joined && !manager(lobby.tournamentId) && !lobby.spectator}
+          onClick={() => open(lobby)}>{lobby.canJoin ? 'Вступить' : lobby.joined || manager(lobby.tournamentId) ? 'Открыть' : lobby.spectator ? 'Смотреть' : 'Набор закрыт'}
           <ChevronRight size={16} /></button></div>)}
         {!home.lobbies.some(item => item.tournamentId === tournament.id) && <p className="muted">Лобби пока нет</p>}
       </div>

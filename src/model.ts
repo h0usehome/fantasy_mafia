@@ -53,11 +53,12 @@ export type Lobby = {
   id: string; tournamentId: string; name: string; capacity: number; mode: Mode; stage: Stage;
   members: string[]; paused: boolean; playerOrder: string[]; abilityOrder: string[];
   picks: Pick[]; abilityPicks: Pick[]; assignments: Record<string, Assignment>; confirmed: string[];
+  ready?: string[];
   revealed: boolean; turn: number;
   teamSize?: number; abilityCount?: number; allowSpectators?: boolean; allowReassignment?: boolean;
   skillSetId?: string; slots?: Ability[]; resetAt?: string; createdBy?: string; inviteActive?: boolean; inviteExpires?: string;
 };
-export type LobbySummary = PickLobby & { joined: boolean; count: number; spectator?: boolean };
+export type LobbySummary = PickLobby & { joined: boolean; canJoin: boolean; count: number; spectator?: boolean };
 type PickLobby = { id: string; tournamentId: string; name: string; capacity: number; mode: Mode; stage: Stage };
 export type ScoreLine = { game: number; base: number; judge: number; bonus: number; wins: number; source?: number; additional?: number; penalty?: number; bonuses: { name: string; points: number }[] };
 export type ScorePlayer = { slot: string; total: number; bonus: number; base?: number; lines: ScoreLine[] };

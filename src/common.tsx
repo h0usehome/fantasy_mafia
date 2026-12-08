@@ -4,7 +4,7 @@ import { Aperture, ArrowUpRight, CircleDot, Crosshair, Eye, Flame, Gem, Layers, 
 import { imageSrc } from './api.ts';
 import type { Ability, Person } from './model.ts';
 
-export const colors = ['#b29cff', '#f1be89', '#9bdccb', '#ec9cbe', '#a5c6ff', '#dac2ef'];
+export const colors = ['#efa0a0', '#e8b7a4', '#f1c4bd', '#e59aa5', '#d4a09c', '#f4d4c7'];
 export const fmt = (value: number) => new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 }).format(value);
 const dateFormat = new Intl.DateTimeFormat('ru-RU', { day: 'numeric', month: 'long', timeZone: 'UTC' });
 export function shortDate(date: string) {

@@ -133,13 +133,15 @@ export function materialize(rows: Rows): State {
       if (player) ((assignments[userOf(item)] ??= {})[player.player_id] ??= []).push(item.skill_slot_id);
     }
     const stage = stages[row.status];
+    const members = same(rows.lobby_members, 'lobby_id', id).filter(member => member.status === 'active')
+      .sort((a, b) => a.joined_at.localeCompare(b.joined_at));
     state.lobbies[id] = {
       id, tournamentId: row.tournament_id, name: row.name, capacity: row.max_members, stage, mode: 'exclusive',
       passwordHash: invite?.password_hash ?? '', inviteActive: invite?.is_active ?? false, inviteExpires: invite?.expires_at ?? undefined,
       allowSpectators: row.allow_spectators, allowReassignment: settings?.allow_skill_reassignment ?? true, resetAt: row.last_test_reset_at ?? undefined,
       createdBy: row.created_by ?? undefined, teamSize: settings?.players_per_team, abilityCount: settings?.skills_per_player, skillSetId: settings?.skill_set_id,
-      members: same(rows.lobby_members, 'lobby_id', id).filter(member => member.status === 'active')
-        .sort((a, b) => a.joined_at.localeCompare(b.joined_at)).map(member => member.user_id),
+      members: members.map(member => member.user_id),
+      ready: members.filter(member => member.is_ready).map(member => member.user_id),
       paused: drafts.some(draft => draft.status === 'paused'), turn: row.turn_revision, playerOrder: order('players'), abilityOrder: order('skills'),
       picks: picks('draft_player_picks', 'player_id'), abilityPicks: picks('draft_skill_picks', 'skill_slot_id'), assignments,
       confirmed: same(rows.fantasy_teams, 'lobby_id', id).filter(team => team.confirmed).map(userOf),

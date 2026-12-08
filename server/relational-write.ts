@@ -137,13 +137,21 @@ export async function persist(tx: TransactionSql, rows: Rows, before: State, aft
       }, ['id'], false);
     }
     for (const userId of previous?.members ?? []) if (!lobby.members.includes(userId)) {
-      await tx`update fantasy_private.lobby_members set status = 'removed', removed_at = now() where id = ${memberId(id, userId)}`;
+      const voluntary = audit.some(entry => entry.action === 'leave' && entry.lobbyId === id && entry.actorId === userId);
+      await tx`update fantasy_private.lobby_members set status = ${voluntary ? 'left' : 'removed'}, removed_at = now(), is_ready = false
+        where id = ${memberId(id, userId)}`;
     }
     for (const userId of lobby.members) {
-      if (previous?.members.includes(userId)) continue;
+      const ready = lobby.ready?.includes(userId) ?? false;
+      if (previous?.members.includes(userId)) {
+        if (ready !== (previous.ready?.includes(userId) ?? false)) {
+          await tx`update fantasy_private.lobby_members set is_ready = ${ready} where id = ${memberId(id, userId)}`;
+        }
+        continue;
+      }
       const membership = memberId(id, userId) ?? stableId(id, userId);
       memberIds.set(id + '/' + userId, membership);
-      await save('lobby_members', { id: membership, lobby_id: id, user_id: userId, status: 'active', removed_at: null,
+      await save('lobby_members', { id: membership, lobby_id: id, user_id: userId, status: 'active', removed_at: null, is_ready: ready,
         joined_at: iso(Date.now()) }, ['id']);
     }
     const lineupsChanged = !isDeepStrictEqual([lobby.assignments, lobby.picks], [previous?.assignments, previous?.picks]);

@@ -57,10 +57,42 @@ test('PostgreSQL: два подключения, независимые драф
     assert.throws(() => viewLobby(start, a, start.people[ordinary]), /Доступ/);
     await assert.rejects(play(scoped, { type: 'testLobby', lobbyId: a, action: 'fill' }), /недоступен/);
     await assert.rejects(run({ type: 'testLobby', lobbyId: c, action: 'fill' }), /владельцу/);
+    assert.equal(homeView(start, start.people[owner], false).lobbies.find(item => item.id === c)?.canJoin, true);
+    await assert.rejects(run({ type: 'join', lobbyId: c, password: 'wrong' }), /Неверный пароль/);
+    await run({ type: 'join', lobbyId: c, password: 'local-game-password' });
+    const joined = await second.read();
+    assert.equal(joined.people[owner].role, 'owner');
+    const ownLobby = homeView(joined, joined.people[owner], false).lobbies.find(item => item.id === c);
+    assert.equal(ownLobby?.joined, true);
+    assert.equal(ownLobby?.canJoin, false);
     for (let index = 0; index < 5; index++) {
       await assert.rejects(play(ordinary, { type: 'join', lobbyId: c, password: 'wrong' }), /Неверный пароль/);
     }
     await assert.rejects(play(ordinary, { type: 'join', lobbyId: c, password: 'local-game-password' }), /Слишком много/);
+    const selfService = await run({ type: 'createLobby', tournamentId: realTournament, name: name + ' participants', password: 'local-self-service',
+      capacity: 2, mode: 'exclusive', teamSize: 2, abilityCount: 1, skillSetId: set.id }).then(result => result.id!);
+    await assert.rejects(play(ordinary, { type: 'setReady', lobbyId: selfService, ready: true }), /Сначала вступите/);
+    for (const id of [ordinary, scoped]) await play(id, { type: 'join', lobbyId: selfService, password: 'local-self-service' });
+    await play(ordinary, { type: 'setReady', lobbyId: selfService, ready: true });
+    assert.deepEqual((await second.read()).lobbies[selfService].ready, [ordinary]);
+    await play(ordinary, { type: 'leave', lobbyId: selfService });
+    const [left] = await sql`select status, is_ready from fantasy_private.lobby_members where lobby_id = ${selfService} and user_id = ${ordinary}`;
+    assert.deepEqual(left, { status: 'left', is_ready: false });
+    await play(scoped, { type: 'setReady', lobbyId: selfService, ready: true });
+    assert.equal((await second.read()).lobbies[selfService].stage, 'recruiting');
+    await play(scoped, { type: 'setReady', lobbyId: selfService, ready: false });
+    await play(ordinary, { type: 'join', lobbyId: selfService, password: 'local-self-service' });
+    assert.deepEqual((await second.read()).lobbies[selfService].ready, []);
+    await Promise.all([
+      play(ordinary, { type: 'setReady', lobbyId: selfService, ready: true }),
+      play(scoped, { type: 'setReady', lobbyId: selfService, ready: true }, second),
+    ]);
+    const automatic = (await second.read()).lobbies[selfService];
+    assert.equal(automatic.stage, 'draft');
+    assert.equal(automatic.playerOrder.length, 2);
+    const [draftCount] = await sql`select count(*)::int as total from fantasy_private.drafts where lobby_id = ${selfService}`;
+    assert.equal(draftCount.total, 1);
+    await assert.rejects(play(ordinary, { type: 'leave', lobbyId: selfService }), /до начала драфта/);
     await run({ type: 'testLobby', lobbyId: a, action: 'fill' });
     await run({ type: 'control', lobbyId: a, action: 'start' });
     const active = (await db.read()).lobbies[a];

@@ -31,7 +31,7 @@ export function checkPassword(password: string, hash: string) {
 }
 export function newLobby(id: string, tournamentId: string, name: string, capacity: number, mode: Lobby['mode'], password: string) {
   return { id, tournamentId, name, capacity, mode, stage: 'recruiting' as const,
-    passwordHash: passwordHash(password), members: [] as string[], paused: false, playerOrder: [] as string[],
+    passwordHash: passwordHash(password), members: [] as string[], ready: [] as string[], paused: false, playerOrder: [] as string[],
     abilityOrder: [] as string[], picks: [] as Lobby['picks'], abilityPicks: [] as Lobby['abilityPicks'],
     assignments: {} as Lobby['assignments'], confirmed: [] as string[], revealed: false, turn: 0 };
 }
