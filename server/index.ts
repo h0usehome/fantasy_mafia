@@ -86,7 +86,10 @@ async function supabaseSession(telegramId: string) {
     const link = await service.auth.admin.generateLink({ type: 'magiclink', email });
     if (link.error || !link.data.properties.hashed_token) throw new GameError(502, 'Supabase Auth не создал сессию');
     const auth = createClient(serviceUrl, publishableKey, { auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false } });
-    const verified = await auth.auth.verifyOtp({ type: 'magiclink', token_hash: link.data.properties.hashed_token });
+    const verified = await auth.auth.verifyOtp({
+  type: 'email',
+  token_hash: link.data.properties.hashed_token,
+});
     const session = verified.data.session;
     if (verified.error || !session) throw new GameError(502, 'Supabase Auth не подтвердил сессию');
     const identity = { id: session.user.id, access: session.access_token, expires: (session.expires_at ?? 0) * 1000 };
