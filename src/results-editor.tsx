@@ -2,178 +2,129 @@ import { useState } from 'react';
 import { api } from './api.ts';
 import { fmt, SectionTitle } from './common.tsx';
 import { roleLabels } from './model.ts';
-import type { Admin, Result, Tournament } from './model.ts';
+import type { Admin, Tournament } from './model.ts';
 import { scoreValue, sourceScore } from './scoring.ts';
-import { csvColumns, parseResultsCsv } from './results-csv.ts';
-import type { Command } from '../server/game.ts';
+import type { Command, planImport } from '../server/game.ts';
 
-type Props = { tournament: Tournament; data: Admin; save: (command: Command) => Promise<unknown>; busy: boolean };
-type Preview = { lobby: string; teams: { place: number; name: string; total: number }[] }[];
-const numberFields = [
-  ['base', 'Победа'], ['judge', 'Ведущие'], ['lh', 'ЛХ'], ['ci', 'Ci'],
-  ['additional', 'Доп. всего'], ['penalty', 'Штраф'],
-] as const;
+type Props = { tournament: Tournament; data: Admin; save: (command: Command) => Promise<unknown>;
+  refresh: () => Promise<unknown>; busy: boolean };
+type Preview = Omit<ReturnType<typeof planImport>, 'base' | 'rows'> & { proof: string };
 
-export function ResultsEditor({ tournament, data, save, busy }: Props) {
+export function ResultsEditor({ tournament, data, save, refresh, busy }: Props) {
   const [game, setGame] = useState(1);
-  const [table, setTable] = useState(1);
-  const [edits, setEdits] = useState<Record<string, Result>>({});
-  const [batch, setBatch] = useState<number[]>([]);
-  const [csv, setCsv] = useState('');
-  const [imported, setImported] = useState<Result[]>([]);
-  const [csvErrors, setCsvErrors] = useState<string[]>([]);
+  const [source, setSource] = useState({ file: '', csv: '' });
+  const [aliases, setAliases] = useState<Record<string, string>>({});
   const [preview, setPreview] = useState<Preview>();
+  const [allowMissing, setAllowMissing] = useState(false);
   const [processing, setProcessing] = useState(false);
+  const [message, setMessage] = useState('');
   const [error, setError] = useState('');
+  const last = data.imports?.[tournament.id]?.at(-1);
+  const history = data.publicationHistory?.filter(item => item.tournamentId === tournament.id).toReversed() ?? [];
+  const rows = data.resultDrafts[tournament.id] ?? [];
+  const games = [...new Set(rows.map(row => row.game))].sort((a, b) => a - b);
+  const players = new Map(data.players.map(player => [player.id, player.nickname]));
+  const roster = new Set(tournament.roster.flatMap(entry => entry.scoreIds ?? [entry.playerId]));
+  const payload = { ...source, aliases, tournamentId: tournament.id };
   const locked = busy || processing;
+  const requiresConsent = Boolean(preview?.warnings.length || preview?.counts.removed);
+  const time = (value: string) => new Date(value).toLocaleString('ru-RU');
 
-  const results = data.resultDrafts[tournament.id] ?? [];
-  const published = new Set((data.published[tournament.id] ?? []).map(row => row.game));
-  const saved = new Map(results.filter(row => row.game === game && (row.table ?? 1) === table).map(row => [row.playerId, row]));
-  const players = tournament.roster.flatMap(entry => (entry.scoreIds ?? [entry.playerId]).map(playerId => ({
-    id: playerId,
-    name: data.players.find(player => player.id === playerId)?.nickname ?? playerId,
-  })));
-  const rows = players.map(({ id }) => edits[id] ?? saved.get(id) ?? {
-    game, table, playerId: id, role: '', outcome: null, base: 0, judge: 0, lh: 0, ci: 0, additional: 0, penalty: 0, events: {},
-  });
-  function edit(row: Result, patch: Partial<Result>) {
-    setPreview(undefined);
-    setEdits(previous => ({ ...previous, [row.playerId]: { ...row, ...patch } }));
-  }
   async function run(task: () => Promise<unknown>) {
-    setProcessing(true);
-    setError('');
+    setProcessing(true); setError(''); setMessage('');
     try { await task(); }
     catch (error) { setError((error as Error).message); }
     finally { setProcessing(false); }
   }
-  function checkCsv() {
-    setImported([]);
-    setCsvErrors([]);
-    try {
-      const result = parseResultsCsv(csv, players, tournament.games);
-      setCsvErrors(result.errors);
-      setImported(result.rows);
-    } catch (error) { setCsvErrors([(error as Error).message]); }
-  }
-  function publish(final: boolean) {
-    const games = final ? Array.from({ length: tournament.games }, (_, index) => index + 1) : batch;
-    void run(async () => {
-      await save({ type: 'publish', tournamentId: tournament.id, games, final });
-      setBatch([]);
-    });
-  }
 
   return <>
-    <div className="panel manage">
-      <SectionTitle title="Черновик результатов" detail="Дополнительные баллы включают ведущих, ЛХ и Ci. Штраф уменьшает итог один раз." />
-      <div className="form-row">
-        <label className="field"><span>Партия</span><select value={game} disabled={locked} onChange={event => {
-          setGame(Number(event.target.value)); setEdits({}); setPreview(undefined);
-        }}>{Array.from({ length: tournament.games }, (_, i) => <option key={i}>{i + 1}</option>)}</select></label>
-        <label className="field"><span>Стол</span><input type="number" min="1" max="30" value={table} disabled={locked} onChange={event => {
-          setTable(Number(event.target.value)); setEdits({}); setPreview(undefined);
-        }} /></label>
+    <section className="panel manage">
+      <SectionTitle title="Загрузка результатов" detail="Загрузите экспорт турнирной таблицы со всеми сыгранными партиями." />
+      <p>{last ? `${last.file} · ${time(last.time)} · партий ${last.games}` : 'CSV ещё не загружен'}</p>
+      <input type="file" accept=".csv,text/csv,text/plain" aria-label="Файл CSV" disabled={locked} onChange={event => {
+        const file = event.currentTarget.files?.[0];
+        if (!file) return;
+        void run(async () => {
+          setPreview(undefined); setAliases({}); setSource({ file: '', csv: '' });
+          if (file.size > 1_800_000) throw new Error('Размер CSV должен быть до 1,8 МБ');
+          setSource({ file: file.name, csv: await file.text() });
+        });
+      }} />
+      <div className="button-row">
+        <button className="secondary" disabled={locked || !source.csv} onClick={() => void run(async () => {
+          setAllowMissing(false); setPreview(undefined);
+          setPreview(await api<Preview>('admin/import/preview', payload));
+        })}>Проверить CSV</button>
       </div>
+      {preview && <div className="form">
+        <strong>{source.file} · игроков {preview.players} · партий {preview.games}</strong>
+        <p>Новых {preview.counts.added} · изменено {preview.counts.changed} · без изменений {preview.counts.unchanged} · исчезло {preview.counts.removed}</p>
+        {!!preview.errors.length && <ul className="error">{preview.errors.map(error => <li key={error}>{error}</li>)}</ul>}
+        {preview.unknown.map(name => <label className="field" key={name}><span>Кому соответствует «{name}»?</span>
+          <select disabled={locked} value={aliases[name] ?? ''} onChange={event => {
+            const value = event.currentTarget.value;
+            setAliases(previous => {
+              const next = { ...previous };
+              if (value) next[name] = value;
+              else delete next[name];
+              return next;
+            });
+          }}>
+            <option value="">Выберите игрока</option>{[...roster].map(id => <option value={id} key={id}>{players.get(id)}</option>)}
+          </select></label>)}
+        {!!preview.warnings.length && <ul>{preview.warnings.map(warning => <li key={warning}>{warning}</li>)}</ul>}
+        {!!preview.totals.length && <details><summary>Изменения очков игроков</summary>
+          <ul>{preview.totals.map((item, i) => <li key={i}>{item.name} · {fmt(item.before)} → {fmt(item.after)}</li>)}</ul>
+        </details>}
+        {preview.teams.map((team, i) => <details key={i}><summary>{team.lobby}</summary>
+          <ol>{team.scores.map((score, j) => <li value={score.place} key={j}>{score.name} · {fmt(score.total)} б.</li>)}</ol>
+        </details>)}
+        {requiresConsent && <label className="check"><input type="checkbox" checked={allowMissing}
+          onChange={event => setAllowMissing(event.currentTarget.checked)} />Подтверждаю обновление при неполных данных. Исчезнувшие строки будут удалены из текущего снимка.</label>}
+        <button className="primary" disabled={locked || !!preview.errors.length || requiresConsent && !allowMissing}
+          onClick={() => void run(async () => {
+            await api('admin/import/confirm', { ...payload, proof: preview.proof, allowMissing, final: false });
+            setPreview(undefined); await refresh();
+            setMessage(tournament.status === 'completed' ? 'Импорт подтверждён. Итоги обновлены при наличии изменений.' : 'Импорт подтверждён');
+          })}>{tournament.status === 'completed' ? 'Подтвердить и обновить итоги' : 'Подтвердить импорт'}</button>
+      </div>}
+      {error && <p className="error" role="alert">{error}</p>}
+      {message && <p role="status">{message}</p>}
+    </section>
+    <section className="panel manage">
+      <SectionTitle title="Публикация" detail={history.length ? `Версия ${history[0].version} · партий в текущем снимке ${games.length}` : 'Публикаций пока нет'} />
+      {tournament.status !== 'completed' && <div className="button-row">
+        <button className="secondary" disabled={locked || !rows.length} onClick={() => void run(
+          () => save({ type: 'publish', tournamentId: tournament.id, final: false }))}>Опубликовать промежуточные</button>
+        <button className="primary" disabled={locked || games.length !== tournament.games} onClick={() => void run(
+          () => save({ type: 'publish', tournamentId: tournament.id, final: true }))}>Опубликовать итоговые</button>
+      </div>}
+      {!!history.length && <details><summary>История публикаций</summary><ul>{history.map(item =>
+        <li key={item.id}>Версия {item.version} · {item.final ? 'итоговая' : 'промежуточная'} · {time(item.time)}</li>)}</ul></details>}
+    </section>
+    {!!rows.length && <details className="panel manage"><summary>Просмотр исходных результатов</summary>
+      <label className="field"><span>Партия</span><select value={game} onChange={event => setGame(Number(event.currentTarget.value))}>
+        {games.map(number => <option key={number}>{number}</option>)}
+      </select></label>
+      <div className="result-grid"><table><thead><tr><th>Игрок</th><th>Стол</th><th>Роль</th><th>Баллы</th></tr></thead><tbody>
+        {rows.filter(row => row.game === game).map(row => <tr key={row.playerId}><td>{players.get(row.playerId)}</td>
+          <td>{row.table}</td><td>{roleLabels[row.role]}</td><td>{fmt(scoreValue(sourceScore(row)))}</td></tr>)}
+      </tbody></table></div>
+    </details>}
+    {tournament.status !== 'completed' && <details className="panel manage"><summary>Замена игрока</summary>
       <form className="form" onSubmit={event => {
         event.preventDefault();
-        void run(async () => {
-          await save({ type: 'saveResults', tournamentId: tournament.id, rows: Object.values(edits) as Extract<Command, { type: 'saveResults' }>['rows'] });
-          setEdits({});
-        });
+        const values = new FormData(event.currentTarget);
+        void run(() => save({ type: 'replace', tournamentId: tournament.id, outgoing: String(values.get('outgoing')),
+          incoming: String(values.get('incoming')), fromGame: Number(values.get('game')) }));
       }}>
-        <div className="result-grid" role="region" aria-label="Таблица результатов партии" tabIndex={0}>
-          <table>
-            <thead><tr><th scope="col">Игрок</th><th scope="col">Роль</th><th scope="col">Исход</th>
-              {numberFields.map(([key, label]) => <th scope="col" key={key}>{label}</th>)}
-              <th scope="col">ПУ</th><th scope="col">Угадайка</th><th scope="col">Дисциплина</th><th scope="col">Исходные очки</th>
-            </tr></thead>
-            <tbody>{rows.map((row, index) => {
-              const { name } = players[index];
-              return <tr key={row.playerId} className={edits[row.playerId] ? 'edited' : ''}>
-                <th scope="row">{name}</th>
-                <td><select aria-label={name + ': роль'} value={row.role} required={Boolean(edits[row.playerId])} onChange={event => edit(row, { role: event.target.value })}>
-                  <option value="">—</option>{Object.entries(roleLabels).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
-                </select></td>
-                <td><select aria-label={name + ': исход'} value={row.outcome ?? ''} onChange={event => {
-                  const outcome = event.target.value as Result['outcome'] || null;
-                  const defaults = tournament.scoringDefaults;
-                  edit(row, { outcome, ...(!saved.has(row.playerId) && defaults && outcome ? { base: defaults[outcome] } : {}) });
-                }}>
-                  <option value="">—</option><option value="win">Победа</option><option value="loss">Поражение</option>
-                </select></td>
-                {numberFields.map(([key, label]) => <td key={key}><input type="number" step="0.0001" min={key === 'penalty' ? 0 : -1000} max="1000"
-                  aria-label={name + ': ' + label} value={row[key] ?? ''} onChange={event => {
-                    const value = Number(event.target.value);
-                    const patch: Partial<Result> = { [key]: value };
-                    if (key === 'judge' || key === 'lh' || key === 'ci') patch.additional = Number(((row.additional ?? 0) + value - (row[key] ?? 0)).toFixed(4));
-                    edit(row, patch);
-                  }} /></td>)}
-                <td><input type="checkbox" aria-label={name + ': ПУ'} checked={row.pu ?? false} onChange={event => edit(row, { pu: event.target.checked })} /></td>
-                <td><select aria-label={name + ': угадайка'} value={row.guess ?? ''} onChange={event => edit(row, { guess: event.target.value as Result['guess'] || null })}>
-                  <option value="">—</option><option value="win">Победа</option><option value="loss">Поражение</option></select></td>
-                <td><input aria-label={name + ': дисциплина'} value={row.disciplinary?.map(item => typeof item === 'string' ? item :
-                  String((item as { kind?: string }).kind ?? '')).join(', ') ?? ''} maxLength={500}
-                  onChange={event => edit(row, { disciplinary: event.target.value ? [event.target.value] : [] })} /></td>
-                <td>{row.role ? fmt(scoreValue(sourceScore(row))) : '—'}</td>
-              </tr>;
-            })}</tbody>
-          </table>
-        </div>
-        <div className="button-row">
-          <button className="secondary" type="button" disabled={locked} onClick={() => void run(async () => {
-            const response = await api<Preview>('admin/preview', { tournamentId: tournament.id,
-              games: batch.length ? batch : [game], rows: Object.values(edits) });
-            setPreview(response);
-          })}>Предварительный расчёт</button>
-          <button className="primary" disabled={locked || !Object.keys(edits).length}>Сохранить черновик</button>
-        </div>
-        {preview && <div>{preview.length ? preview.map(lobby => <details key={lobby.lobby} open><summary>{lobby.lobby}</summary>
-          <ol>{lobby.teams.map(team => <li key={team.name} value={team.place}>{team.name} · {fmt(team.total)} б.</li>)}</ol></details>)
-          : <p className="muted">Расчёт команд появится после драфта. Исходные очки доступны в таблице выше.</p>}</div>}
+        <label className="field"><span>Выбывает</span><select name="outgoing" required>{tournament.roster.map(entry =>
+          <option key={entry.playerId} value={entry.playerId}>{players.get(entry.playerId)}</option>)}</select></label>
+        <label className="field"><span>Вступает</span><select name="incoming" required>{data.players.filter(player => player.active !== false && !roster.has(player.id)).map(player =>
+          <option key={player.id} value={player.id}>{player.nickname}</option>)}</select></label>
+        <label className="field"><span>Первая партия нового игрока</span><input name="game" type="number" min="1" max={tournament.games} required /></label>
+        <button className="secondary" disabled={locked}>Заменить игрока</button>
       </form>
-    </div>
-    <details className="panel manage"><summary>Импорт CSV</summary>
-      <div className="form"><p className="muted">Столбцы: <code>{csvColumns.join(', ')}</code>. Укажите UUID или никнейм игрока. Для исхода и угадайки используйте win, loss или пустое поле.</p>
-        <input type="file" accept=".csv,text/csv,text/plain" aria-label="Файл CSV" onChange={event => {
-          const file = event.target.files?.[0];
-          if (!file) return;
-          setImported([]); setCsvErrors([]);
-          if (file.size > 800_000) { setCsvErrors(['Размер CSV должен быть до 800 КБ']); return; }
-          void file.text().then(setCsv).catch(() => setCsvErrors(['Не удалось прочитать CSV']));
-        }} />
-        <label className="field"><span>Содержимое CSV</span><textarea value={csv} maxLength={800_000} onChange={event => {
-          setCsv(event.target.value); setImported([]); setCsvErrors([]);
-        }} /></label>
-        <div className="button-row"><button className="secondary" disabled={locked || !csv.trim()} onClick={checkCsv}>Проверить и показать</button>
-          <button className="primary" disabled={locked || !imported.length || csvErrors.length > 0} onClick={() => void run(async () => {
-            await save({ type: 'saveResults', tournamentId: tournament.id, rows: imported as Extract<Command, { type: 'saveResults' }>['rows'] });
-            setImported([]); setCsv(''); setEdits({});
-          })}>Сохранить импорт</button></div>
-        {!!csvErrors.length && <ul className="error" role="alert">{csvErrors.map(message => <li key={message}>{message}</li>)}</ul>}
-        {!!imported.length && <><p>{imported.length} строк к сохранению</p><div className="result-grid"><table><thead><tr>
-          <th>Партия</th><th>Стол</th><th>Игрок</th><th>Роль</th><th>Исходные очки</th>
-          </tr></thead><tbody>{imported.map(row => <tr key={[row.game, row.table, row.playerId].join('/')}>
-            <td>{row.game}</td><td>{row.table}</td><td>{players.find(player => player.id === row.playerId)?.name}</td>
-            <td>{roleLabels[row.role]}</td><td>{fmt(scoreValue(sourceScore(row)))}</td>
-          </tr>)}</tbody></table></div></>}
-      </div>
-    </details>
-    <section className="panel manage"><SectionTitle title="Публикация результатов" detail="Опубликованные версии сохраняются. Исправления появятся в следующей версии." />
-      {!!Object.keys(edits).length && <p className="muted">Перед публикацией сохраните правки в таблице.</p>}
-      <div className="publication-games">{Array.from({ length: tournament.games }, (_, index) => index + 1).map(number => {
-        const available = results.some(row => row.game === number);
-        return <label className="check" key={number}><input type="checkbox" checked={batch.includes(number)} disabled={!available || locked}
-          onChange={event => setBatch(event.target.checked ? [...batch, number] : batch.filter(x => x !== number))} />
-          Партия {number}{published.has(number) ? ' · открыта' : ''}</label>;
-      })}</div>
-      <div className="button-row">
-        <button className="secondary" disabled={locked || !batch.length || !!Object.keys(edits).length} onClick={() => publish(false)}>Опубликовать выбранные</button>
-        <button className="primary" disabled={locked || !!Object.keys(edits).length || new Set(results.map(row => row.game)).size !== tournament.games}
-          onClick={() => publish(true)}>Опубликовать итоги</button>
-      </div>
-      {error && <p className="error" role="alert">{error}</p>}
-    </section>
+    </details>}
   </>;
 }

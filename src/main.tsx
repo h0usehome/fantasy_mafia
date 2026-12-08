@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, lazy, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
-import { ArrowRight, CalendarDays, ChevronDown, ChevronRight, CircleUserRound, Clock3, Flag, History, LayoutGrid, LockKeyhole, Radio, Settings2, Swords, Trophy, Users, WifiOff } from 'lucide-react';
-import { act, api, imageSrc, loadHome, subscribe } from './api.ts';
+import { ArrowRight, CalendarDays, ChevronDown, ChevronRight, CircleUserRound, Clock3, Flag, LayoutGrid, LockKeyhole, Radio, Settings2, Swords, Trophy, Users, WifiOff } from 'lucide-react';
+import { act, api, ApiError, imageSrc, loadHome, subscribe, telegramBack } from './api.ts';
 import type { Connection } from './api.ts';
 import type { Command } from '../server/game.ts';
 import { Avatar, Brand, Empty, Modal, SectionTitle, fmt, shortDate } from './common.tsx';
@@ -13,13 +13,14 @@ import './style.css';
 
 const AdminPanel = lazy(() => import('./admin.tsx').then(module => ({ default: module.AdminPanel })));
 
-type Page = 'my' | 'tournaments' | 'history' | 'profile' | 'admin';
-const navigation = [['my', 'Мои фэнтези', Swords], ['tournaments', 'Турниры', Trophy], ['history', 'История', History], ['profile', 'Профиль', CircleUserRound]] as const;
+type Page = 'my' | 'tournaments' | 'profile' | 'admin';
+const navigation = [['my', 'Мои фэнтези', Swords], ['tournaments', 'Турниры', Trophy], ['profile', 'Профиль', CircleUserRound]] as const;
 type Route = { page: Page; lobby?: string };
 function currentRoute(): Route {
   const params = new URLSearchParams(location.search);
-  const page = params.get('page') as Page;
-  return { page: page && ['my', 'tournaments', 'history', 'profile', 'admin'].includes(page) ? page : 'my', lobby: params.get('lobby') || undefined };
+  const requested = params.get('page');
+  const page = (requested === 'history' ? 'profile' : requested) as Page;
+  return { page: page && ['my', 'tournaments', 'profile', 'admin'].includes(page) ? page : 'my', lobby: params.get('lobby') || undefined };
 }
 function App() {
   const [home, setHome] = useState<Home>();
@@ -65,6 +66,10 @@ function App() {
     return () => window.removeEventListener('popstate', back);
   }, []);
   useEffect(() => {
+    if (!home || home.demo || !route.lobby && route.page === 'my') return;
+    return telegramBack(() => go(route.lobby ? route.page : 'my', undefined, true));
+  }, [home?.demo, route.page, route.lobby]);
+  useEffect(() => {
     if (!home) return;
     const first = home.rooms.find(view => view.lobby.stage === 'draft');
     if (!visited && first) go('my', first.lobby.id, true);
@@ -86,7 +91,10 @@ function App() {
     void api<LobbyView>('lobbies/' + encodeURIComponent(route.lobby)).then(room => {
       if (active) { setExtra(room); setRoomError(''); }
     }).catch(error => {
-      if (active) { setExtra(undefined); setRoomError(error.message); }
+      if (!active) return;
+      if (error instanceof ApiError && (error.status === 403 || error.status === 404)) go('my', undefined, true);
+      setExtra(undefined);
+      setRoomError(error.message);
     });
     return () => { active = false; };
   }, [route.lobby, home]);
@@ -164,9 +172,6 @@ function App() {
             {roomError && <p className="error" role="alert">{roomError}</p>}
             {route.page === 'my' && <MyFantasy active={active} meId={me.id} open={id => go('my', id)} tour={() => go('tournaments')} />}
             {route.page === 'tournaments' && <Tournaments home={home} open={openLobby} />}
-            {route.page === 'history' && <><h1 className="page-title">История</h1>{completed.length ? <div className="lobby-cards">{completed.map(view =>
-              <LobbyTile key={view.lobby.id} view={view} meId={me.id} open={() => go('history', view.lobby.id)} />)}</div> :
-              <Empty text="Завершённые фэнтези появятся здесь после турнира" />}</>}
             {route.page === 'profile' && <><h1 className="page-title">Профиль</h1><div className="panel profile-panel"><Avatar person={me} /><div><h2>{me.name}</h2>
               <p>{me.admin ? 'Администратор' : 'Участник'}</p></div></div><div className="team-metrics">
                 <div><Swords size={20} /><span>Активные фэнтези</span><strong>{active.length}</strong></div>
@@ -245,7 +250,7 @@ function LobbyTile({ view, meId, open }: { view: LobbyView; meId: string; open: 
   });
   const action = highlight ? 'Перейти к пику' : lobby.stage === 'confirmation' && !confirmed ? 'Подтвердить состав' :
     lobby.stage === 'playing' || lobby.stage === 'completed' ? 'Посмотреть таблицу' : 'Открыть лобби';
-  return <article className="lobby-tile" style={{ backgroundImage: 'var(--card-veil), url(' + JSON.stringify(imageSrc(tournament.cover || '/media/arena.webp')) + ')' }}>
+  return <article className="lobby-tile"><img className="cover-photo" src={imageSrc(tournament.cover || '/media/arena.webp')} alt="" />
     <span className={'badge ' + (highlight ? 'highlight' : '')}>{highlight ? 'Ваш ход' : stages[lobby.stage]}</span>
     <h2>{tournament.name}</h2><p>{lobby.name}</p>
     <div className="tile-meta"><span><Users size={15} />{lobby.members.length}/{lobby.capacity}</span>
@@ -259,11 +264,11 @@ function Tournaments({ home, open }: { home: Home; open: (item: LobbySummary) =>
   const [filter, setFilter] = useState('all');
   const filters = [['all', 'Все'], ['upcoming', 'Предстоящие'], ['active', 'Активные'], ['completed', 'Завершённые']];
   const manager = (id: string) => home.me.role || home.me.manages?.includes(id) || home.demo && home.me.admin;
-  const shown = home.tournaments.filter(tournament => filter === 'all' || tournament.status === filter);
+  const shown = home.tournaments.filter(tournament => !tournament.archived && (filter === 'all' || tournament.status === filter));
   return <><h1 className="page-title">Турниры</h1><div className="filters">{filters.map(([id, text]) => <button key={id} onClick={() => setFilter(id)} className={filter === id ? 'active' : ''}>{text}</button>)}</div>
     {!shown.length && <Empty text="В этой категории пока нет турниров" />}
     {shown.map(tournament => <article className="panel tournament-tile" key={tournament.id}>
-      <div className="tournament-cover" style={{ backgroundImage: 'var(--card-veil), url(' + JSON.stringify(imageSrc(tournament.cover || '/media/arena.webp')) + ')' }}>
+      <div className="tournament-cover"><img className="cover-photo" src={imageSrc(tournament.cover || '/media/arena.webp')} alt="" />
         <span className="badge">{tournament.test ? 'Тестовый турнир' : tournament.draft ? 'Черновик' : filters.find(([id]) => id === tournament.status)?.[1]}</span><h2>{tournament.name}</h2><p>{tournament.description}</p>
         <div className="arena-meta"><span><CalendarDays size={16} />{shortDate(tournament.start)}{tournament.start !== tournament.end && tournament.end ? ' – ' + shortDate(tournament.end) : ''}</span>
           <span><Users size={16} />{tournament.size} игроков</span></div>

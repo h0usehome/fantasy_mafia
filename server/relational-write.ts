@@ -39,6 +39,8 @@ export async function persist(tx: TransactionSql, rows: Rows, before: State, aft
   const { save, remove } = saver(tx);
   const audit = after.audit.slice(before.audit.length);
   const actor = audit.at(-1)?.actorId ?? null;
+  if (after.removal?.kind === 'lobby') await tx`select fantasy_private.delete_test_lobby(${after.removal.id}, ${after.removal.actorId})`;
+  if (after.removal?.kind === 'tournament') await tx`select fantasy_private.delete_test_tournament(${after.removal.id}, ${after.removal.actorId})`;
   for (const [id, user] of changed(after.people, before.people)) {
     const old = before.people[id];
     if (!old || !isDeepStrictEqual([user.name, user.avatar, user.username, user.authId], [old.name, old.avatar, old.username, old.authId])) {
@@ -68,7 +70,7 @@ export async function persist(tx: TransactionSql, rows: Rows, before: State, aft
       conditions: { roles: effect.roles, is_win: effect.win, pu: effect.pu, guess_result: effect.guess, judge_points_min: effect.minJudge } }, ['id'], false);
   }
   for (const [id, set] of changed(after.skillSets ?? {}, before.skillSets ?? {})) {
-    await save('skill_sets', { id, name: set.name, description: set.description, version: set.version, is_active: set.active }, ['id']);
+    await save('skill_sets', { id, name: set.name, description: set.description, version: set.version, is_active: set.active, is_test: set.test ?? false }, ['id']);
     for (const item of set.items) await save('skill_set_items', {
       skill_set_id: id, skill_version_id: item.abilityId, available_copies: item.copies,
     }, ['skill_set_id', 'skill_version_id'], false);
@@ -77,7 +79,7 @@ export async function persist(tx: TransactionSql, rows: Rows, before: State, aft
     const old = before.tournaments[id];
     await save('tournaments', { id, name: tournament.name, description: tournament.description, starts_at: tournament.start || null,
       ends_at: tournament.end || null, cover_url: tournament.cover || null, status: tournament.draft ? 'draft' : tournament.status,
-      is_test: tournament.test ?? false, game_count: tournament.games, created_by: tournament.createdBy ?? null }, ['id']);
+      archived: tournament.archived ?? false, is_test: tournament.test ?? false, game_count: tournament.games, created_by: tournament.createdBy ?? null }, ['id']);
     if (!isDeepStrictEqual(old?.roster, tournament.roster)) {
       for (const item of old?.roster ?? []) {
         if (!tournament.roster.some(entry => entry.playerId === item.playerId)) {
@@ -89,8 +91,11 @@ export async function persist(tx: TransactionSql, rows: Rows, before: State, aft
         if (isDeepStrictEqual(previous, entry)) continue;
         await save('tournament_players', { tournament_id: id, player_id: entry.playerId, status: 'active',
           nickname_override: entry.nickname ?? null, photo_override_url: entry.image ?? null,
-          note_override: entry.note ?? null, score_player_ids: entry.scoreIds ?? null }, ['tournament_id', 'player_id']);
+          note_override: entry.note ?? null, score_player_ids: entry.scoreIds ?? null, replacements: entry.replacements ?? null }, ['tournament_id', 'player_id']);
       }
+    }
+    for (const setId of old?.skillSetIds ?? []) {
+      if (!tournament.skillSetIds?.includes(setId)) await remove('tournament_skill_sets', { tournament_id: id, skill_set_id: setId });
     }
     for (const setId of tournament.skillSetIds ?? []) {
       if (!old?.skillSetIds?.includes(setId)) await save('tournament_skill_sets', { tournament_id: id, skill_set_id: setId }, ['tournament_id', 'skill_set_id']);
@@ -119,7 +124,7 @@ export async function persist(tx: TransactionSql, rows: Rows, before: State, aft
   for (const [id, lobby] of changed(after.lobbies, before.lobbies)) {
     const previous = before.lobbies[id];
     const tournament = after.tournaments[lobby.tournamentId];
-    await save('lobbies', { id, tournament_id: lobby.tournamentId, name: lobby.name, max_members: lobby.capacity, status: statuses[lobby.stage],
+    await save('lobbies', { id, tournament_id: lobby.tournamentId, name: lobby.name, max_members: lobby.capacity, status: lobby.cancelled ? 'cancelled' : statuses[lobby.stage],
       allow_spectators: lobby.allowSpectators ?? false, created_by: lobby.createdBy ?? null, turn_revision: lobby.turn,
       last_test_reset_at: lobby.resetAt ?? null }, ['id']);
     if (lobby.passwordHash !== previous?.passwordHash || lobby.inviteActive !== previous?.inviteActive) {
@@ -230,6 +235,14 @@ export async function persist(tx: TransactionSql, rows: Rows, before: State, aft
     const previous = new Map((before.results[id] ?? []).map(row => [[row.game, row.table ?? 1, row.playerId].join('/'), row]));
     const gameIds = new Map(rows.tournament_games.filter(row => row.tournament_id === id)
       .map(row => [row.game_number + '/' + row.table_number, row.id]));
+    const current = new Set(results.map(row => [row.game, row.table ?? 1, row.playerId].join('/')));
+    const removed = [...previous].filter(([key]) => !current.has(key)).map(([, row]) => ({
+      game_id: gameIds.get(row.game + '/' + (row.table ?? 1))!, player_id: row.playerId,
+    }));
+    if (removed.length) await tx`delete from fantasy_private.player_game_results r
+      using jsonb_to_recordset(${tx.json(removed)}::jsonb) as old(game_id uuid, player_id uuid)
+      where r.tournament_id = ${id} and r.game_id = old.game_id and r.player_id = old.player_id`;
+    const updates = [];
     for (const result of results) {
       const table = result.table ?? 1;
       const key = result.game + '/' + table;
@@ -240,20 +253,34 @@ export async function persist(tx: TransactionSql, rows: Rows, before: State, aft
         gameIds.set(key, gameId);
         await save('tournament_games', { id: gameId, tournament_id: id, game_number: result.game, table_number: table }, ['id'], false);
       }
-      await save('player_game_results', { tournament_id: id, game_id: gameId, player_id: result.playerId,
+      updates.push({ tournament_id: id, game_id: gameId, player_id: result.playerId,
         role: result.role || null, is_win: result.outcome === null ? null : result.outcome === 'win', entered_by: actor,
         base_points: result.base, bonus_points: result.additional ?? result.judge, penalty_points: result.penalty ?? 0,
         flags: { ...result.flags, pu: result.pu ?? false, guess_result: result.guess ?? null },
         additional_data: { ...result.metadata, judge_points: result.judge, lh_points: result.lh ?? 0, ci_points: result.ci ?? 0,
-          disciplinary_events: result.disciplinary ?? [] } }, ['game_id', 'player_id']);
+          disciplinary_events: result.disciplinary ?? [] } });
     }
+    if (updates.length) await tx`insert into fantasy_private.player_game_results
+      (tournament_id, game_id, player_id, role, is_win, entered_by, base_points, bonus_points, penalty_points, flags, additional_data)
+      select tournament_id, game_id, player_id, role, is_win, entered_by, base_points, bonus_points, penalty_points, flags, additional_data
+      from jsonb_populate_recordset(null::fantasy_private.player_game_results, ${tx.json(updates)}::jsonb)
+      on conflict (game_id, player_id) do update set role = excluded.role, is_win = excluded.is_win, entered_by = excluded.entered_by,
+      base_points = excluded.base_points, bonus_points = excluded.bonus_points, penalty_points = excluded.penalty_points,
+      flags = excluded.flags, additional_data = excluded.additional_data`;
+  }
+  for (const [id, imports] of changed(after.imports ?? {}, before.imports ?? {})) {
+    for (const record of imports.slice(before.imports?.[id]?.length ?? 0)) await save('result_imports', {
+      id: record.id, tournament_id: id, imported_by: record.actorId, file_name: record.file,
+      games: record.games, rows: record.rows, imported_at: record.time,
+    }, ['id'], false);
   }
   for (const [, adjustment] of changed(byId(after.adjustments), byId(before.adjustments))) {
     await save('score_adjustments', { id: adjustment.id, lobby_id: adjustment.lobbyId,
       member_id: memberId(adjustment.lobbyId, adjustment.userId), points: adjustment.points, reason: adjustment.reason,
       created_by: adjustment.actorId ?? actor, created_at: adjustment.time ?? iso(Date.now()) }, ['id'], false);
   }
-  for (const publication of (after.publications ?? []).slice(before.publications?.length ?? 0)) {
+  const priorPublications = new Set(before.publications?.map(item => item.id));
+  for (const publication of (after.publications ?? []).filter(item => !priorPublications.has(item.id))) {
     const { id, tournamentId, version, results, standings, actorId, time, final } = publication;
     const ruleId = after.tournaments[tournamentId].scoringRuleId ?? stableId(tournamentId, 'scoring');
     const adjustments = Object.fromEntries(Object.entries(standings).map(([lobbyId, teams]) => [lobbyId,

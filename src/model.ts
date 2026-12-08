@@ -21,7 +21,7 @@ export type Person = {
   notifications?: Record<NotificationType, boolean>; lastSeen?: string;
 };
 export type Player = { id: string; nickname: string; image: string; note: string; active?: boolean };
-export type Entry = { playerId: string; nickname?: string; image?: string; note?: string; scoreIds?: string[] };
+export type Entry = { playerId: string; nickname?: string; image?: string; note?: string; scoreIds?: string[]; replacements?: {id:string; fromGame:number}[] };
 export type TournamentPlayer = Player & { slot: string };
 export type Condition = 'any' | 'win' | 'loss' | 'role' | 'event';
 export type Metric = 'base_points' | 'judge_points' | 'lh_points' | 'ci_points';
@@ -38,7 +38,7 @@ export type Tournament = {
   id: string; name: string; cover: string; description: string; start: string; end: string;
   games: number; size: number; roster: Entry[]; abilities: Ability[]; abilityCount: number;
   roles: string[]; events: string[]; status: TournamentStatus;
-  test?: boolean; draft?: boolean; scoringRuleId?: string; scoringDefaults?: { name: string; win: number; loss: number }; skillSetIds?: string[]; createdBy?: string;
+  test?: boolean; draft?: boolean; archived?: boolean; scoringRuleId?: string; scoringDefaults?: { name: string; win: number; loss: number }; skillSetIds?: string[]; createdBy?: string;
 };
 export type Result = {
   game: number; playerId: string; role: string; base: number; judge: number;
@@ -53,7 +53,7 @@ export type Lobby = {
   id: string; tournamentId: string; name: string; capacity: number; mode: Mode; stage: Stage;
   members: string[]; paused: boolean; playerOrder: string[]; abilityOrder: string[];
   picks: Pick[]; abilityPicks: Pick[]; assignments: Record<string, Assignment>; confirmed: string[];
-  ready?: string[];
+  ready?: string[]; cancelled?: boolean;
   revealed: boolean; turn: number;
   teamSize?: number; abilityCount?: number; allowSpectators?: boolean; allowReassignment?: boolean;
   skillSetId?: string; slots?: Ability[]; resetAt?: string; createdBy?: string; inviteActive?: boolean; inviteExpires?: string;
@@ -73,15 +73,18 @@ export type Home = {
   me: Person; demo: boolean; realtime?: { url: string; key: string; userId?: string }; people: Person[];
   tournaments: TournamentSummary[]; lobbies: LobbySummary[]; rooms: LobbyView[];
 };
-export type SkillSet = { id: string; name: string; description: string; version: number; active: boolean;
+export type SkillSet = { id: string; name: string; description: string; version: number; active: boolean; test?: boolean;
   items: { abilityId: string; copies: number }[]; };
 export type Publication = {
   id: string; tournamentId: string; version: number; actorId: string; time: string; final: boolean;
   results: Result[]; standings: Record<string, Standing[]>;
 };
+export type ImportRecord = {id:string; file:string; games:number; rows:number; time:string; actorId:string };
 export type Admin = {
+  lobbies?: (PickLobby & { count: number; cancelled?: boolean })[];
   tournaments: Tournament[]; players: Player[]; abilities: Ability[]; people: Person[];
   resultDrafts: Record<string, Result[]>; published: Record<string, Result[]>;
+  imports?: Record<string, ImportRecord[]>; publicationHistory?: Omit<Publication, 'actorId' | 'results' | 'standings'>[];
   audit: Audit[]; membershipCounts: Record<string, number>; skillSets?: SkillSet[];
   tournamentAdmins?: Record<string, string[]>; relational?: boolean;
 };

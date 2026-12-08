@@ -31,6 +31,7 @@ test('миграция: приватное состояние, RLS сигнал�
     assert.deepEqual((await db.query('select user_id from public.fantasy_signals')).rows, [{ user_id: actor }]);
     await assert.rejects(db.query('update public.fantasy_signals set revision = 2'), /permission denied/);
     await assert.rejects(db.query('select * from fantasy_private.state'), /permission denied/);
+    await assert.rejects(db.query('select * from fantasy_private.result_imports'), /permission denied/);
     await db.exec('reset role; set role anon');
     await assert.rejects(db.query('select * from public.fantasy_signals'), /permission denied/);
   } finally { await db.close(); }

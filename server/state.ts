@@ -1,8 +1,8 @@
 import { scryptSync, randomBytes, timingSafeEqual } from 'node:crypto';
 import { playerSequence } from '../src/model.ts';
-import type { Ability, Adjustment, Audit, Lobby, Person, Player, Result, Tournament, NotificationType, Publication, SkillSet } from '../src/model.ts';
+import type { Ability, Adjustment, Audit, Lobby, Person, Player, Result, Tournament, NotificationType, Publication, SkillSet, ImportRecord } from '../src/model.ts';
 
-export type Notice = { id: string; recipient: string; text: string; lobbyId?: string; tournamentId?: string; kind?: NotificationType; key?: string; attempts: number; due: number; state?: 'pending' | 'processing' | 'sent' | 'failed' };
+export type Notice = { id: string; recipient: string; text: string; lobbyId?: string; tournamentId?: string; kind?: NotificationType; key?: string; attempts: number; due: number; state?: 'pending' | 'processing' | 'sent' | 'failed' | 'cancelled' };
 export type State = {
   revision: number; people: Record<string, Person>; players: Record<string, Player>;
   abilities: Record<string, Ability>; tournaments: Record<string, Tournament>;
@@ -10,6 +10,8 @@ export type State = {
   results: Record<string, Result[]>; published: Record<string, Result[]>;
   adjustments: Adjustment[]; audit: Audit[]; attempts: Record<string, number[]>;
   outbox: Notice[];
+  removal?: { kind: 'lobby' | 'tournament'; id: string; actorId: string };
+  imports?: Record<string, ImportRecord[]>;
   relational?: boolean;
   deliveries?: { id: string; attempts: number; ok: boolean; messageId?: number }[];
   publications?: Publication[];

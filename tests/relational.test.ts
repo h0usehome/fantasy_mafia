@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import postgres from 'postgres';
-import { adminView, execute, homeView, parseCommand, viewLobby } from '../server/game.ts';
+import { adminView, confirmImport, execute, homeView, planImport, parseCommand, viewLobby } from '../server/game.ts';
 import { postgresStore } from '../server/store.ts';
 import { playerSequence } from '../src/model.ts';
 import type { Result } from '../src/model.ts';
@@ -121,23 +121,52 @@ test('PostgreSQL: два подключения, независимые драф
     }
     const results: Result[] = [1,2].flatMap(game => ids.map(playerId => ({ game, playerId, role: 'civilian',
       outcome: 'win', events: {}, base: 1.2345, judge: 1.38, additional: 1.88, penalty: 0.0001 })));
-    await run({ type: 'saveResults', tournamentId: tournament, rows: results as Extract<Command, { type: 'saveResults' }>['rows'] });
-    await run({ type: 'publish', tournamentId: tournament, games: [1] });
-    await run({ type: 'publish', tournamentId: tournament, games: [1] });
+    const csv = (rows: Result[]) => 'game,table,player,role,outcome,base,judge,additional,penalty,discipline\n' +
+      rows.map(row => [row.game, row.table ?? 1, row.playerId, row.role, row.outcome, row.base, row.judge,
+        row.additional, row.penalty, row.disciplinary?.[0] ?? ''].join(',')).join('\n');
+    const upload = (source: string, allowMissing = false, expectedBase?: string) => db.write(state => {
+      const actor = state.people[owner];
+      const plan = planImport(state, actor, tournament, source, {});
+      if (expectedBase && plan.base !== expectedBase) throw new Error('Устаревший предпросмотр');
+      const result = confirmImport(state, actor, tournament, 'source.csv', plan, allowMissing, false);
+      return { result, users: result.users };
+    });
+    const first = csv(results.filter(row => row.game === 1));
+    await assert.rejects(run({ type: 'saveResults', tournamentId: tournament, rows: [{ ...results[0], disciplinary: [] }] }), /CSV/);
+    const initial = await second.read();
+    const base = planImport(initial, initial.people[owner], tournament, first, {}).base;
+    const writers = await Promise.allSettled([upload(first, false, base), upload(first, false, base)]);
+    assert.equal(writers.filter(write => write.status === 'fulfilled').length, 1);
+    const stale = writers.find(write => write.status === 'rejected');
+    assert.match(stale?.reason.message, /Устаревший/);
+    await upload(first);
+    await run({ type: 'publish', tournamentId: tournament });
+    await run({ type: 'publish', tournamentId: tournament });
     const partial = await second.read();
     const publications = () => sql`select id, version, status from fantasy_private.result_publications where tournament_id = ${tournament} order by version`;
     const [version1] = await publications();
     assert.equal((await publications()).length, 1);
+    assert.equal(partial.imports?.[tournament]?.length, 1);
     assert.equal(viewLobby(partial, a, partial.people[owner]).publishedGames, 1);
     assert.equal(viewLobby(partial, a, partial.people[owner]).standings[0].total, 6.8381492);
     await assert.rejects(sql`update fantasy_private.result_publications set is_final = true where id = ${version1.id}`, /immutable/);
     await assert.rejects(sql`delete from fantasy_private.lobby_standings where publication_id = ${version1.id}`, /immutable/);
-    await run({ type: 'saveResults', tournamentId: tournament, rows: [{
-      ...results[0], disciplinary: ['отметка'], base: 2.2345,
-    }] });
-    await run({ type: 'publish', tournamentId: tournament, games: [1] });
-    await run({ type: 'publish', tournamentId: tournament, games: [2], final: true });
-    assert.equal((await publications()).length, 3);
+    const corrected = [...results];
+    corrected[0] = { ...results[0], table: 2, disciplinary: ['отметка'], base: 2.2345 };
+    await upload(csv(corrected));
+    await assert.rejects(upload(first), /Подтвердите/);
+    const withTable = await second.read();
+    assert.equal(withTable.results[tournament].length, 20);
+    assert.equal(withTable.results[tournament].find(row => row.playerId === corrected[0].playerId && row.game === 1)?.table, 2);
+    const extra = await run({ type: 'createLobby', tournamentId: tournament, name: 'Отмена', password: 'pass',
+      capacity: 5, teamSize: 2, mode: 'exclusive', skillSetId: set.id });
+    await run({ type: 'cancelLobby', lobbyId: extra.id!, name: 'Отмена' });
+    await run({ type: 'publish', tournamentId: tournament });
+    await run({ type: 'publish', tournamentId: tournament, final: true });
+    corrected[1] = { ...corrected[1], base: 3.2345 };
+    await upload(csv(corrected));
+    await upload(csv(corrected));
+    assert.equal((await publications()).length, 4);
     await run({ type: 'testLobby', lobbyId: a, action: 'reset' });
     const reset = await second.read();
     assert.equal(reset.lobbies[a].picks.length, 0);
@@ -147,6 +176,18 @@ test('PostgreSQL: два подключения, независимые драф
     assert.equal(reset.outbox.filter(item => item.tournamentId === tournament).length, 0);
     const [signal] = await sql`select user_id from public.fantasy_signals where user_id = ${authId}`;
     assert.equal(signal.user_id, authId);
+    await assert.rejects(play(ordinary, { type: 'deleteLobby', lobbyId: b, name: reset.lobbies[b].name }), /недоступен|права/);
+    await run({ type: 'deleteLobby', lobbyId: b, name: reset.lobbies[b].name });
+    const cleaned = await second.read();
+    assert.equal(cleaned.lobbies[b], undefined);
+    assert.equal(cleaned.results[tournament].length, 20);
+    assert.equal((await publications()).length, 4);
+    await run({ type: 'deleteTournament', tournamentId: tournament, name: cleaned.tournaments[tournament].name });
+    const remaining = await second.read();
+    assert.equal(remaining.tournaments[tournament], undefined);
+    assert.ok(ids.every(id => remaining.players[id]));
+    assert.ok(remaining.skillSets?.[set.id!]);
+
   } finally {
     await Promise.all([db.close(), second.close(), sql.end()]);
   }

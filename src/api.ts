@@ -19,7 +19,8 @@ export async function api<T>(path: string, body?: unknown): Promise<T> {
 }
 export const act = (command: Command) => api<{ id?: string; replayed?: boolean }>('actions', command);
 
-type TelegramApp = { initData: string; ready(): void; expand(): void; openTelegramLink?(link: string): void };
+type TelegramBackButton = { show(): void; hide(): void; onClick(callback: () => void): void; offClick(callback: () => void): void };
+type TelegramApp = { initData: string; BackButton?: TelegramBackButton; ready(): void; expand(): void; openTelegramLink?(link: string): void };
 let telegramLoader: Promise<TelegramApp | undefined> | undefined;
 function telegramApp() { return (window as Window & { Telegram?: { WebApp?: TelegramApp } }).Telegram?.WebApp; }
 function loadTelegram() {
@@ -34,6 +35,21 @@ function loadTelegram() {
     document.head.append(script);
   });
   return telegramLoader;
+}
+export function telegramBack(handler: () => void) {
+  let active = true;
+  let button: TelegramBackButton | undefined;
+  void loadTelegram().then(app => {
+    if (!active || !app?.BackButton) return;
+    button = app.BackButton;
+    button.onClick(handler);
+    button.show();
+  });
+  return () => {
+    active = false;
+    button?.offClick(handler);
+    button?.hide();
+  };
 }
 let pendingLogin: Promise<Home> | undefined;
 let initializedMiniApp = false;

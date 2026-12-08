@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, CalendarDays, Check, ChevronRight, Clock3, Download, ListOrdered, LogOut, Medal, Pause, Search, Share2, Swords, Trophy, Users, Zap } from 'lucide-react';
+import { ArrowLeft, ArrowRight, CalendarDays, Check, ChevronRight, Clock3, Download, Flag, ListOrdered, LogOut, Medal, Pause, Search, Share2, Swords, Trophy, Users, Zap } from 'lucide-react';
 import { abilitySequence, playerSequence, stages } from './model.ts';
 import type { Assignment, LobbyView, Person, TournamentPlayer } from './model.ts';
 import type { Command } from '../server/game.ts';
@@ -24,7 +24,7 @@ export function Room({ view, me, mutate, online, back, onLeave }: {
   const panel = tab === 'game' && playing ? 'standings' : tab;
   return <>
     <button className="crumb" onClick={back}><ArrowLeft size={14} /> Мои фэнтези <ChevronRight size={13} /><span>{lobby.name}</span></button>
-    <header className="arena" style={{ backgroundImage: 'var(--arena-veil), url(' + JSON.stringify(imageSrc(tournament.cover || '/media/arena.webp')) + ')' }}>
+    <header className="arena"><img className="cover-photo" src={imageSrc(tournament.cover || '/media/arena.webp')} alt="" />
       <div className="arena-content">
         <div className={'hero-status ' + (lobby.paused ? 'paused' : '')}><span />{lobby.paused ? 'Драфт на паузе' : stages[lobby.stage]}</div>
         <h1>{tournament.name}</h1>
@@ -314,7 +314,7 @@ function Team({ view, me, edit }: { view: LobbyView; me: Person; edit?: () => vo
       ...(publishedGames && score ? [score.place + ' место · ' + fmt(score.total) + ' б.'] : [])].join('\n'), lobby.id);
   }
   return <section>
-    <SectionTitle title="Моя команда"  detail={team.length ? 'Игроков в составе: ' + team.length : undefined}>
+    <SectionTitle title="Моя команда"  >
       {team.length > 0 && <div className="button-row">{edit && <button className="secondary" onClick={edit}>Способности</button>}
         <button className="primary" disabled={busy} onClick={() => void poster(false)}><Download size={16} /> Постер команды</button>
         <button className="secondary" onClick={shareTeam}><Share2 size={16} /> В Telegram</button>
@@ -323,13 +323,14 @@ function Team({ view, me, edit }: { view: LobbyView; me: Person; edit?: () => vo
     {error && <p className="error" role="alert">{error}</p>}
     {!team.length && <Empty text="После первого пика здесь появится ваша команда" />}
     {team.length > 0 && <>
-      <div className="team-metrics"><div><Trophy size={20} /><span>Результат</span><strong>{publishedGames ? fmt(score?.total ?? 0) : '—'}</strong></div>
+      <div className="team-metrics team-overview"><div><Trophy size={20} /><span>Результат</span><strong>{publishedGames ? fmt(score?.total ?? 0) : '—'}</strong></div>
         <div><Medal size={20} /><span>Место в лобби</span><strong>{publishedGames ? score?.place : '—'}</strong></div>
+        <div><Flag size={20} /><span>Исходные</span><strong>{publishedGames ? fmt(score?.base ?? 0) : '—'}</strong></div>
         <div><Zap size={20} /><span>Бонусы</span><strong>{publishedGames ? fmt(score?.bonus ?? 0) : '—'}</strong></div></div>
       <div className="results-cards">{team.map(player => {
         const detail = score?.players.find(item => item.slot === player.slot);
         return <article className="result-card" key={player.slot}>
-          <div className="player-photo">{player.image && <img src={imageSrc(player.image)} alt="" />}</div><div className="result-copy"><h3>{player.nickname}</h3>
+          <div className="player-photo">{player.image ? <img src={imageSrc(player.image)} alt="" /> : <span>{player.nickname.slice(0, 1)}</span>}</div><div className="result-copy"><h3>{player.nickname}</h3>
           <p className="muted">{(lobby.assignments[me.id]?.[player.slot] ?? []).map(id => abilities.find(item => item.id === id)?.name).filter(Boolean).join(', ') || 'Способности не назначены'}</p>
           <strong>{fmt(detail?.total ?? 0)} б.</strong> <span className="bonus">+{fmt(detail?.bonus ?? 0)} от способностей</span>
           {detail && detail.lines.length > 0 && <details><summary>Начисления</summary>{detail.lines.map(line => <div className="score-detail" key={line.game}>

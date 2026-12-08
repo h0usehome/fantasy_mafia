@@ -17,8 +17,6 @@
   --soft-accent: #f2cccc;
   --green: #a0cbb0;
   --danger: #ffbac0;
-  --arena-veil: linear-gradient(90deg, #1a1114f5 0%, #24151a8f 54%, #321c2529 100%);
-  --card-veil: linear-gradient(90deg, #1e1418f2 5%, #2a171d5e 100%);
 }
 *, *::before, *::after { box-sizing: border-box; }
 body { margin: 0; min-width: 320px; background: var(--background); color: var(--text); }
@@ -135,11 +133,9 @@ progress::-moz-progress-bar { background: var(--accent); border-radius: 10px; }
 .players-grid { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 11px; }
 .player-card, .result-card { overflow: hidden; min-width: 0; border-radius: 10px; border: 1px solid var(--border); background: var(--surface); }
 .player-card.picked { border-color: var(--border); }
-.player-card.picked img { filter: grayscale(.55) brightness(.76); }
 .player-photo { position: relative; aspect-ratio: 1.15; overflow: hidden; display: grid; place-items: center; background: radial-gradient(ellipse at center,#56353e,#281b20); }
 .player-photo img { width: 100%; height: 100%; object-fit: cover; object-position: center 39%; }
 .player-photo > span { font-size: 3.5rem; font-weight: 850; color: var(--accent); }
-.player-photo::after { content: ''; position: absolute; inset: auto 0 0; height: 42%; background: linear-gradient(transparent,#1a121645); pointer-events: none; }
 .player-info { display: grid; align-content: start; padding: 9px; }
 .player-info h3 { font-size: 1.04rem; overflow-wrap: anywhere; }
 .player-info > span { display: block; color: var(--muted); font-size: .68rem; margin-top: 3px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
@@ -349,7 +345,6 @@ input[type=checkbox] { accent-color: var(--button); }
 
 .arena, .lobby-tile, .tournament-cover {
   background-color: #392229;
-  background-blend-mode: normal, luminosity;
 }
 .check-in .section-title { align-items: start; flex-wrap: wrap; }
 .check-in-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; }
@@ -357,3 +352,23 @@ input[type=checkbox] { accent-color: var(--button); }
 .leave-lobby { color: var(--soft-accent); }
 .check-in .error { margin-bottom: 12px; }
 .ready-state { display: inline-flex; align-items: center; gap: 5px; color: var(--green); font-size: .72rem; font-weight: 790; }
+
+.cover-photo { display: block; width: 100%; height: clamp(110px, 20vw, 210px); object-fit: cover; }
+.arena { display: grid; align-content: start; min-height: auto; }
+.lobby-tile .cover-photo { height: 104px; border-radius: 7px; }
+.team-overview { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.results-cards { grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); }
+.results-cards .result-card { display: flex; flex-direction: column; min-width: 0; }
+.result-copy { overflow-wrap: anywhere; }
+button, a, input, select, textarea { touch-action: manipulation; }
+@media (max-width: 650px) {
+  .arena { min-height: auto; }
+  .results-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .results-cards .player-photo { aspect-ratio: 1.25; }
+  .results-cards .result-copy { padding: 8px; }
+  .results-cards .bonus { display: block; }
+  .team-metrics div { gap: 3px; }
+  .team-metrics svg { width: 14px; height: 14px; }
+  .team-metrics strong { font-size: 1.16rem; }
+  input, select, textarea { font-size: 16px; }
+}

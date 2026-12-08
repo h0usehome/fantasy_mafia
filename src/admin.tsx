@@ -46,6 +46,7 @@ export function AdminPanel({ home, data, refresh, mutate, openRoom }: {
   const [panel, setPanel] = useState<Panel>('tournaments');
   const [editor, setEditor] = useState<{ type: 'tournament' | 'player' | 'ability' | 'lobby'; id?: string }>();
   const [selected, setSelected] = useState<string>();
+  const [tournamentAction, setTournamentAction] = useState<Tournament>();
   const [query, setQuery] = useState('');
   const [status, setStatus] = useState('');
   const [busy, setBusy] = useState(false);
@@ -72,14 +73,16 @@ export function AdminPanel({ home, data, refresh, mutate, openRoom }: {
       {editor?.type === 'tournament' ? <Wizard key={editor.id ?? 'new'} original={data.tournaments.find(item => item.id === editor.id)}
         data={data} save={save} done={() => setEditor(undefined)} busy={busy} owner={home.me.role === 'owner'} global={global} /> :
         <><SectionTitle title="Турниры">{global && <button className="primary" onClick={() => setEditor({ type: 'tournament' })}><Plus size={17} /> Новый турнир</button>}</SectionTitle>
-          <div className="panel admin-list">{data.tournaments.map(item => <div key={item.id}><strong>{item.name}</strong><span>{item.size} игроков · {item.games} игр{item.test ? ' · тестовый' : ''}{item.draft ? ' · черновик' : ''}</span>
-            <button className="secondary" onClick={() => setEditor({ type: 'tournament', id: item.id })}>Настроить</button></div>)}</div></>}
+          <div className="panel admin-list">{data.tournaments.map(item => <div key={item.id}><strong>{item.name}</strong><span>{item.size} игроков · {item.games} игр{item.test ? ' · тестовый' : ''}{item.draft ? ' · черновик' : ''}{item.archived ? ' · архив' : ''}</span>
+            <div className="button-row"><button className="secondary" onClick={() => setEditor({ type: 'tournament', id: item.id })}>Настроить</button>
+              {data.relational && (item.test && home.me.role === 'owner' || !item.test && item.status === 'completed' && !item.archived) &&
+                <button className="secondary" onClick={() => setTournamentAction(item)}>{item.test ? 'Удалить' : 'Архивировать'}</button>}</div></div>)}</div></>}
     </>}
     {panel === 'lobbies' && <><SectionTitle title="Лобби"><button className="primary" onClick={() => setEditor({ type: 'lobby' })}><Plus size={17} /> Новое лобби</button></SectionTitle>
-      <div className="panel admin-list">{home.lobbies.filter(item => data.tournaments.some(t => t.id === item.tournamentId)).map(item => <div key={item.id}><strong>{item.name}</strong>
-        <span>{item.count}/{item.capacity} · {stages[item.stage]}</span>
+      <div className="panel admin-list">{(data.lobbies ?? home.lobbies).filter(item => data.tournaments.some(t => t.id === item.tournamentId)).map(item => <div key={item.id}><strong>{item.name}</strong>
+        <span>{item.count}/{item.capacity} · {'cancelled' in item && item.cancelled ? 'Отменено' : stages[item.stage]}</span>
         <button className="secondary" onClick={() => setSelected(selected === item.id ? undefined : item.id)}>Управлять</button></div>)}</div>
-      {selected && <ManageLobby key={selected} id={selected} data={data} save={save} openRoom={openRoom} home={home} />}
+      {selected && (data.lobbies ?? home.lobbies).some(item => item.id === selected) && <ManageLobby key={selected} id={selected} data={data} save={save} openRoom={openRoom} home={home} />}
     </>}
     {panel === 'players' && <><SectionTitle title="База игроков">{global && <button className="primary" onClick={() => setEditor({ type: 'player' })}><Plus size={17} /> Добавить игрока</button>}</SectionTitle>
       <Field title="Поиск по никнейму"><input type="search" value={query} onChange={event => setQuery(event.target.value)} /></Field>
@@ -93,7 +96,7 @@ export function AdminPanel({ home, data, refresh, mutate, openRoom }: {
       {data.relational && <SkillSets data={data} global={global} save={save} busy={busy} />}</>}
     {panel === 'users' && <><SectionTitle title="Пользователи" /><div className="panel admin-list">{data.people.map(item => <div key={item.id}>
       <strong>{item.name}</strong><span>{item.admin ? 'Администратор' : 'Участник'} · лобби: {data.membershipCounts[item.id] ?? 0}</span></div>)}</div></>}
-    {panel === 'results' && <Results data={data} save={save} busy={busy} />}
+    {panel === 'results' && <Results data={data} save={save} refresh={refresh} busy={busy} />}
     {panel === 'audit' && <><SectionTitle title="Журнал действий" />{data.audit.length ? <div className="panel admin-list audit">{data.audit.map((item, i) =>
       <div key={i}><strong>{actions[item.action] ?? item.action}</strong><span>{new Date(item.time).toLocaleString('ru-RU')} · {item.actor}</span>
         <details><summary>Детали</summary><p>{item.detail}</p></details></div>)}</div> : <Empty text="Здесь появятся действия администратора" />}</>}
@@ -107,6 +110,15 @@ export function AdminPanel({ home, data, refresh, mutate, openRoom }: {
       }} /></Modal>}
     {editor?.type === 'lobby' && <Modal title="Новое лобби" close={() => setEditor(undefined)}>
       <LobbyForm data={data} busy={busy} save={async command => { await save(command); setEditor(undefined); }} /></Modal>}
+    {tournamentAction && <Modal title={tournamentAction.test ? 'Удалить тестовый турнир?' : 'Архивировать турнир?'} close={() => setTournamentAction(undefined)}>
+      <p>«{tournamentAction.name}»</p>
+      <p>{tournamentAction.test ? 'Будут удалены все лобби, драфты, составы, импорты и опубликованные результаты этого турнира.'
+        : 'Турнир исчезнет из общего списка. Итоги останутся в истории участников.'}</p>
+      <ErrorText message={error} />
+      <button className="primary" disabled={busy} onClick={() => void save({
+        type: tournamentAction.test ? 'deleteTournament' : 'archiveTournament', tournamentId: tournamentAction.id, name: tournamentAction.name,
+      }).then(() => setTournamentAction(undefined)).catch(() => {})}>Подтвердить</button>
+    </Modal>}
   </section>;
 }
 
@@ -237,8 +249,11 @@ function Wizard({ original, data, save, done, busy, owner, global }: { original?
           <Field title="Число игроков"><select value={form.size} onChange={event => put('size', Number(event.target.value))}>{formats.map(item => <option key={item}>{item}</option>)}</select></Field>
           {data.relational ? <>{form.status === 'upcoming' && <label className="check"><input type="checkbox" checked={!form.draft}
             onChange={event => put('draft', !event.target.checked)} />Открыть регистрацию</label>}
-            {owner && <label className="check"><input type="checkbox" disabled={!!original} checked={Boolean(form.test)}
-            onChange={event => put('test', event.target.checked)} />Тестовый турнир</label>}</> : <Field title="Статус турнира"><select value={form.status} onChange={event => put('status', event.target.value as Tournament['status'])}>
+            {owner && <label className="check"><input type="checkbox" disabled={Boolean(original && (original.status !== 'upcoming' || data.lobbies?.some(room => room.tournamentId === original.id && !room.cancelled && room.stage !== 'recruiting')))} checked={Boolean(form.test)}
+            onChange={event => {
+              const test = event.target.checked;
+              setForm(current => ({ ...current, test, skillSetIds: current.skillSetIds?.filter(id => test || !data.skillSets?.find(set => set.id === id)?.test) }));
+            }} />Тестовый турнир</label>}</> : <Field title="Статус турнира"><select value={form.status} onChange={event => put('status', event.target.value as Tournament['status'])}>
             {Object.entries(displayStatus).map(([value, name]) => <option value={value} key={value}>{name}</option>)}</select></Field>}</div></>}
       {step === 1 && <><SectionTitle title="Состав турнира" detail={form.roster.length + ' из ' + form.size} />
         <div className="form-row"><Field title="Поиск по базе"><input value={search} onChange={event => setSearch(event.target.value)} /></Field>
@@ -252,7 +267,7 @@ function Wizard({ original, data, save, done, busy, owner, global }: { original?
           <button type="button" className="secondary" onClick={() => { setEntry(item); setDialog('override'); }}>Данные для турнира</button>
           <button type="button" className="icon-button" aria-label="Убрать из состава" onClick={() => put('roster', form.roster.filter(found => found !== item))}><X size={16} /></button></div>)}</div></>}
       {step === 2 && (data.relational ? <><SectionTitle title="Наборы способностей" detail="Для каждого лобби можно выбрать один из отмеченных наборов." />
-        {(data.skillSets ?? []).filter(set => set.active).map(set => <label className="check" key={set.id}>
+        {(data.skillSets ?? []).filter(set => set.active && (form.test || !set.test || original?.skillSetIds?.includes(set.id) && !original.test)).map(set => <label className="check" key={set.id}>
           <input type="checkbox" checked={(form.skillSetIds ?? []).includes(set.id)} disabled={original?.skillSetIds?.includes(set.id)}
             onChange={event => put('skillSetIds', event.target.checked ? [...(form.skillSetIds ?? []), set.id] : (form.skillSetIds ?? []).filter(id => id !== set.id))} />
           {set.name} · {set.items.reduce((sum, item) => sum + item.copies, 0)} копий</label>)}</> : <><div className="form-row"><Field title="Способностей на игрока"><input type="number" min="0" max="4" required value={form.abilityCount}
@@ -337,7 +352,7 @@ function LobbyOptions({ data, tournamentId, lobby }: { data: Admin; tournamentId
   return <><Field title="Игроков на команду"><input type="number" name="teamSize" min="1" max="15" defaultValue={lobby?.teamSize ?? 2} required /></Field>
     <Field title="Способностей на игрока"><select name="abilityCount" defaultValue={lobby?.abilityCount ?? 1}><option value="1">1</option><option value="2">2</option></select></Field>
     <Field title="Набор способностей"><select key={tournamentId} name="skillSet" defaultValue={lobby?.skillSetId ?? ''}>
-      <option value="">Первый набор турнира</option>{data.skillSets?.filter(set => data.tournaments.find(item => item.id === tournamentId)?.skillSetIds?.includes(set.id))
+      <option value="">Первый набор турнира</option>{data.skillSets?.filter(set => data.tournaments.find(item => item.id === tournamentId)?.skillSetIds?.includes(set.id) && (!set.test || data.tournaments.some(item => item.id === tournamentId && item.test)))
         .map(set => <option key={set.id} value={set.id}>{set.name}</option>)}</select></Field>
     <label className="check"><input type="checkbox" name="spectators" defaultChecked={lobby?.allowSpectators} />Разрешить зрителей после старта</label></>;
 }
@@ -363,7 +378,7 @@ function ManageLobby({ id, data, home, save, openRoom }: { id: string; data: Adm
   const [view, setView] = useState<LobbyView>();
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const [confirm, setConfirm] = useState<'undo' | 'complete' | 'reset'>();
+  const [confirm, setConfirm] = useState<'undo' | 'complete' | 'reset' | 'cancel' | 'delete'>();
   const load = () => api<LobbyView>('lobbies/' + id).then(setView).catch(error => setError(error.message));
   useEffect(() => { void load(); }, [id, home, data]);
   if (!view) return error ? <ErrorText message={error} /> : null;
@@ -371,14 +386,20 @@ function ManageLobby({ id, data, home, save, openRoom }: { id: string; data: Adm
   const isTest = data.relational && tournament.test && home.me.role === 'owner';
   async function run(command: Command) {
     setBusy(true); setError('');
-    try { await save(command); await load(); setConfirm(undefined); }
+    try { await save(command); if (command.type !== 'deleteLobby') await load(); setConfirm(undefined); }
     catch (error) { setError((error as Error).message); }
     finally { setBusy(false); }
   }
   const activeDraft = lobby.stage === 'draft' || lobby.stage === 'abilities' && lobby.mode === 'exclusive';
-  return <div className="panel manage"><SectionTitle title={lobby.name} detail={stages[lobby.stage]}><button className="secondary" onClick={() => openRoom(id)}>Открыть лобби</button></SectionTitle>
+  return <div className="panel manage"><SectionTitle title={lobby.name} detail={lobby.cancelled ? 'Отменено' : stages[lobby.stage]}>
+    {!lobby.cancelled && <button className="secondary" onClick={() => openRoom(id)}>Открыть лобби</button>}</SectionTitle>
     <ErrorText message={error} />
-    <div className="button-row">
+    {data.relational && <div className="button-row">
+      {!lobby.cancelled && !['playing', 'completed'].includes(lobby.stage) &&
+        <button className="secondary" onClick={() => setConfirm('cancel')}>Отменить лобби</button>}
+      {isTest && <button className="secondary" onClick={() => setConfirm('delete')}>Удалить лобби</button>}
+    </div>}
+    {!lobby.cancelled && <><div className="button-row">
       {lobby.stage === 'recruiting' && <button className="primary" disabled={busy} onClick={() => void run({ type: 'control', lobbyId: id, action: 'start' })}>Начать драфт</button>}
       {activeDraft && <button className="secondary" disabled={busy} onClick={() => void run({ type: 'control', lobbyId: id, action: lobby.paused ? 'resume' : 'pause' })}>
         {lobby.paused ? 'Продолжить драфт' : 'Приостановить драфт'}</button>}
@@ -415,24 +436,31 @@ function ManageLobby({ id, data, home, save, openRoom }: { id: string; data: Adm
       <Field title="Добавить"><select name="add"><option value="">—</option>{data.people.filter(person => !lobby.members.includes(person.id) && (!person.test || isTest)).map(person =>
         <option value={person.id} key={person.id}>{person.name}</option>)}</select></Field>
       <button className="secondary" disabled={busy}>Изменить участников</button></form>}
-    {['playing', 'completed'].includes(lobby.stage) && <form className="form form-row" onSubmit={event => {
+    {!data.relational && ['playing', 'completed'].includes(lobby.stage) && <form className="form form-row" onSubmit={event => {
       event.preventDefault(); const data = new FormData(event.currentTarget);
       void run({ type: 'adjust', lobbyId: id, userId: text(data, 'user'), points: Number(data.get('points')), reason: text(data, 'reason') });
     }}><Field title="Участник"><select name="user" required>{people.map(person => <option value={person.id} key={person.id}>{person.name}</option>)}</select></Field>
       <Field title="Корректировка"><input name="points" type="number" step="0.01" required /></Field>
       <Field title="Причина"><input name="reason" required maxLength={100} /></Field><button className="secondary" disabled={busy}>Начислить</button></form>}
-    {confirm && <Modal title={confirm === 'undo' ? 'Отменить последний пик?' : confirm === 'reset' ? 'Сбросить тестовый драфт?' : 'Завершить лобби?'} close={() => setConfirm(undefined)}>
+    </>}
+    {(confirm === 'cancel' || confirm === 'delete') && <Modal title={confirm === 'cancel' ? 'Отменить лобби?' : 'Удалить тестовое лобби?'} close={() => setConfirm(undefined)}>
+      <p>«{lobby.name}»</p><p>{confirm === 'cancel' ? 'Лобби закроется для участников и перестанет учитываться при публикации итогов.'
+        : 'Участники, драфт, пики, составы, назначения, очки этого лобби и ожидающие уведомления будут удалены.'}</p>
+      <ErrorText message={error} /><button className="primary" disabled={busy} onClick={() => void run({
+        type: confirm === 'cancel' ? 'cancelLobby' : 'deleteLobby', lobbyId: id, name: lobby.name,
+      })}>Подтвердить</button></Modal>}
+    {confirm && confirm !== 'cancel' && confirm !== 'delete' && <Modal title={confirm === 'undo' ? 'Отменить последний пик?' : confirm === 'reset' ? 'Сбросить тестовый драфт?' : 'Завершить лобби?'} close={() => setConfirm(undefined)}>
       <p>{confirm === 'undo' ? 'Драфт будет поставлен на паузу. Участникам потребуется заново подтвердить составы.' : confirm === 'reset' ? 'Лобби вернётся к набору. Исходные партии и опубликованные версии сохранятся.' : 'Лобби перейдёт в историю участников.'}</p>
       <ErrorText message={error} /><button className="primary" disabled={busy} onClick={() => void run(confirm === 'reset' ? { type: 'testLobby', lobbyId: id, action: 'reset' } : { type: 'control', lobbyId: id, action: confirm })}>Подтвердить</button></Modal>}
   </div>;
 }
 
-function Results({ data, save, busy }: { data: Admin; save: Mutation; busy: boolean }) {
+function Results({ data, save, refresh, busy }: { data: Admin; save: Mutation; refresh: () => Promise<void>; busy: boolean }) {
   const [tournamentId, setTournament] = useState(data.tournaments[0]?.id ?? '');
   const tournament = data.tournaments.find(item => item.id === tournamentId);
   return <><SectionTitle title="Результаты игр" /><Field title="Турнир"><select value={tournamentId} onChange={event => setTournament(event.target.value)}>
     <option value="">Выберите турнир</option>{data.tournaments.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}</select></Field>
-    {tournament && (data.relational ? <ResultsEditor key={tournament.id} tournament={tournament} data={data} save={save} busy={busy} />
+    {tournament && (data.relational ? <ResultsEditor key={tournament.id} tournament={tournament} data={data} save={save} refresh={refresh} busy={busy} />
       : <ResultForms key={tournament.id} tournament={tournament} data={data} save={save} busy={busy} />)}</>;
 }
 function ResultForms({ tournament, data, save, busy }: { tournament: Tournament; data: Admin; save: Mutation; busy: boolean }) {

@@ -1,11 +1,11 @@
 import express from 'express';
 import type { Request, Response } from 'express';
-import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { createClient } from '@supabase/supabase-js';
 import { z } from 'zod';
-import { adminView, execute, GameError, homeView, parseCommand, previewResults, viewLobby } from './game.ts';
+import { adminView, execute, GameError, homeView, parseCommand, planImport, confirmImport, previewResults, viewLobby } from './game.ts';
 import { demoState } from './state.ts';
 import type { State } from './state.ts';
 import type { Person } from '../src/model.ts';
@@ -146,6 +146,36 @@ app.post('/api/admin/preview', async (req, res) => {
   const state = await store.read();
   res.json(previewResults(state, sessionUser(req, state), req.body));
 });
+const importInput = z.object({
+  tournamentId: z.string().max(64), file: z.string().trim().min(1).max(255),
+  csv: z.string().min(1).max(1_800_000), aliases: z.record(z.string().max(100), z.string().max(64)),
+});
+function importPreviewToken(input: z.infer<typeof importInput>, user: Person, base: string) {
+  const digest = createHash('sha256').update(input.csv).digest('hex');
+  return sign(JSON.stringify([user.id, input.tournamentId, input.file, digest, Object.entries(input.aliases).sort(), base]));
+}
+app.post('/api/admin/import/preview', async (req, res) => {
+  const input = importInput.parse(req.body);
+  const state = await store.read();
+  const user = sessionUser(req, state);
+  const { base, rows, ...preview } = planImport(state, user, input.tournamentId, input.csv, input.aliases);
+  res.json({ ...preview, errors: preview.errors.slice(0, 50), recordCount: rows.length,
+    proof: importPreviewToken(input, user, base) });
+});
+app.post('/api/admin/import/confirm', async (req, res) => {
+  const input = importInput.extend({ proof: z.string().length(43), allowMissing: z.boolean(), final: z.boolean() }).parse(req.body);
+  const { users } = await store.write(state => {
+    const user = sessionUser(req, state);
+    const plan = planImport(state, user, input.tournamentId, input.csv, input.aliases);
+    if (!secureEqual(input.proof, importPreviewToken(input, user, plan.base))) {
+      throw new GameError(409, 'Данные изменились. Проверьте CSV ещё раз');
+    }
+    const result = confirmImport(state, user, input.tournamentId, input.file, plan, input.allowMissing, input.final);
+    return { result, users: result.users };
+  });
+  if (demo) signal(users);
+  res.json({ ok: true });
+});
 app.post('/api/actions', async (req, res) => {
   const command = parseCommand(req.body);
   const { result, users } = await store.write(state => {
@@ -252,7 +282,7 @@ if (!demo && origin) {
         next.state = 'processing';
         next.due = now + 60_000;
         const person = state.people[next.recipient];
-        const allowed = !person?.blocked && !(next.tournamentId && state.tournaments[next.tournamentId]?.test)
+        const allowed = !person?.blocked && !(next.lobbyId && state.lobbies[next.lobbyId]?.cancelled) && !(next.tournamentId && state.tournaments[next.tournamentId]?.test)
           && (next.key?.startsWith('draft_turn:') && !next.tournamentId || !next.kind || person?.notifications?.[next.kind] !== false);
         return { result: { next, telegramId: allowed ? person?.telegramId : undefined } };
       });

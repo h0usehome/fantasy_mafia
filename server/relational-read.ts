@@ -10,7 +10,7 @@ export const tables = [
   'lobbies', 'lobby_settings', 'lobby_members', 'lobby_invites', 'lobby_skill_slots', 'drafts', 'draft_turns',
   'draft_player_picks', 'draft_skill_picks', 'fantasy_teams', 'fantasy_team_players', 'player_skill_assignments',
   'tournament_games', 'player_game_results', 'score_adjustments', 'result_publications', 'lobby_standings',
-  'fantasy_player_scores', 'lobby_join_attempts', 'notification_queue', 'notification_logs', 'audit_logs', 'scoring_rules',
+  'fantasy_player_scores', 'lobby_join_attempts', 'notification_queue', 'notification_logs', 'audit_logs', 'scoring_rules', 'result_imports',
 ] as const;
 export type Table = typeof tables[number];
 // Rows at the SQL boundary retain PostgreSQL column names and JSON values.
@@ -65,6 +65,11 @@ export function materialize(rows: Rows): State {
   state.publications = [];
   state.tournamentAdmins = {};
   state.deliveries = [];
+  state.imports = {};
+  for (const row of [...rows.result_imports].sort((a, b) => a.imported_at.localeCompare(b.imported_at) || a.id.localeCompare(b.id))) {
+    (state.imports[row.tournament_id] ??= []).push({ id: row.id, file: row.file_name, games: row.games,
+      rows: row.rows, time: row.imported_at, actorId: row.imported_by });
+  }
   for (const row of rows.users) {
     const role = first(rows.admins, 'user_id', row.id)?.role;
     const manages = same(rows.tournament_admins, 'user_id', row.id).map(item => item.tournament_id as string);
@@ -85,7 +90,7 @@ export function materialize(rows: Rows): State {
     state.abilities[row.id] = readAbility(row, first(rows.skills, 'id', row.skill_id));
   }
   for (const row of rows.skill_sets) {
-    state.skillSets[row.id] = { id: row.id, name: row.name, version: row.version, active: row.is_active,
+    state.skillSets[row.id] = { id: row.id, name: row.name, version: row.version, active: row.is_active, test: row.is_test,
       description: row.description ?? '', items: same(rows.skill_set_items, 'skill_set_id', row.id).map(item => ({
         abilityId: item.skill_version_id, copies: item.available_copies,
       })) };
@@ -93,7 +98,7 @@ export function materialize(rows: Rows): State {
   for (const row of rows.tournaments.filter(row => row.status !== 'cancelled')) {
     const roster = same(rows.tournament_players, 'tournament_id', row.id).filter(item => item.status === 'active').map(item => ({
       playerId: item.player_id, nickname: item.nickname_override ?? undefined, image: item.photo_override_url ?? undefined,
-      note: item.note_override ?? undefined, scoreIds: item.score_player_ids ?? undefined,
+      note: item.note_override ?? undefined, scoreIds: item.score_player_ids ?? undefined, replacements: item.replacements ?? undefined,
     }));
     const skillSetIds = same(rows.tournament_skill_sets, 'tournament_id', row.id).map(item => item.skill_set_id as string);
     const abilityIds = new Set(skillSetIds.flatMap(id => state.skillSets?.[id].items.map(item => item.abilityId) ?? []));
@@ -105,7 +110,7 @@ export function materialize(rows: Rows): State {
       size: roster.length, games: row.game_count ?? Math.max(1, ...games.map(game => game.game_number)), roster, skillSetIds,
       abilities: [...abilityIds].map(id => state.abilities[id]), abilityCount: 1, roles: Object.keys(roleLabels), events: [],
       status: row.status === 'active' || row.status === 'completed' ? row.status : 'upcoming',
-      draft: row.status === 'draft', test: row.is_test, scoringRuleId: settings?.scoring_rule_id ?? undefined,
+      draft: row.status === 'draft', test: row.is_test, archived: row.archived, scoringRuleId: settings?.scoring_rule_id ?? undefined,
       scoringDefaults: rule?.rules.entry_defaults ? { name: rule.name, ...rule.rules.entry_defaults } : undefined, createdBy: row.created_by ?? undefined,
     };
     state.tournaments[row.id] = tournament;
@@ -114,7 +119,7 @@ export function materialize(rows: Rows): State {
   }
   const memberById = new Map(rows.lobby_members.map(row => [row.id, row.user_id as string]));
   const userOf = (row: Row) => memberById.get(row.member_id)!;
-  for (const row of rows.lobbies.filter(row => row.status !== 'cancelled' && state.tournaments[row.tournament_id])) {
+  for (const row of rows.lobbies.filter(row => state.tournaments[row.tournament_id])) {
     const id = row.id;
     const settings = first(rows.lobby_settings, 'lobby_id', id);
     const invite = first(rows.lobby_invites, 'lobby_id', id);
@@ -132,11 +137,11 @@ export function materialize(rows: Rows): State {
       const player = players.find(player => player.member_id === item.member_id && player.slot_number === item.player_slot_number);
       if (player) ((assignments[userOf(item)] ??= {})[player.player_id] ??= []).push(item.skill_slot_id);
     }
-    const stage = stages[row.status];
+    const stage = stages[row.status] ?? 'recruiting';
     const members = same(rows.lobby_members, 'lobby_id', id).filter(member => member.status === 'active')
       .sort((a, b) => a.joined_at.localeCompare(b.joined_at));
     state.lobbies[id] = {
-      id, tournamentId: row.tournament_id, name: row.name, capacity: row.max_members, stage, mode: 'exclusive',
+      id, tournamentId: row.tournament_id, name: row.name, capacity: row.max_members, stage, cancelled: row.status === 'cancelled', mode: 'exclusive',
       passwordHash: invite?.password_hash ?? '', inviteActive: invite?.is_active ?? false, inviteExpires: invite?.expires_at ?? undefined,
       allowSpectators: row.allow_spectators, allowReassignment: settings?.allow_skill_reassignment ?? true, resetAt: row.last_test_reset_at ?? undefined,
       createdBy: row.created_by ?? undefined, teamSize: settings?.players_per_team, abilityCount: settings?.skills_per_player, skillSetId: settings?.skill_set_id,

@@ -1,4 +1,4 @@
-import type { Ability, Adjustment, Lobby, Metric, Result, Standing, Tournament } from './model.ts';
+import type { Entry, Ability, Adjustment, Lobby, Metric, Result, Standing, Tournament } from './model.ts';
 
 // Inputs in PostgreSQL have four fractional digits. A product of two inputs
 // has at most eight. All additions, multiplications, and rank comparisons use integers.
@@ -34,18 +34,30 @@ export function skillEffect(ability: Ability, result: Result): bigint {
 }
 export const scoreValue = numeric;
 
+export function playerAtGame(entry: Entry, game: number) {
+  return entry.replacements?.findLast(item=>item.fromGame<=game)?.id ?? entry.scoreIds?.[0] ?? entry.playerId;
+}
+
 export function calculateStandings(tournament: Tournament, lobby: Lobby, results: Result[], adjustments: Adjustment[]): Standing[] {
   const abilities = new Map((lobby.slots ?? tournament.abilities).map(ability => [ability.id, ability]));
   const entries = new Map(tournament.roster.map(entry => [entry.scoreIds?.[0] ?? entry.playerId, entry]));
   const ordered = [...results].sort((a, b) => a.game - b.game || (a.table ?? 1) - (b.table ?? 1));
+  const byPlayer = new Map<string, Result[]>();
+  for (const result of ordered) {
+    const games = byPlayer.get(result.playerId) ?? [];
+    games.push(result);
+    byPlayer.set(result.playerId, games);
+  }
   const ranked = lobby.members.map(userId => {
     let wins = 0;
     let teamBase = 0n;
     let teamBonus = 0n;
     const players = lobby.picks.filter(pick => pick.userId === userId).map(({ itemId: slot }) => {
       const entry = entries.get(slot);
-      const eligible = new Set(entry?.scoreIds ?? [slot]);
-      const perGame = new Map(ordered.filter(result => eligible.has(result.playerId)).map(result => [result.game, result]));
+      const eligible = (entry?.scoreIds ?? [slot]).flatMap(id => byPlayer.get(id) ?? []);
+      const perGame = new Map(eligible.sort((a, b) => a.game - b.game || (a.table ?? 1) - (b.table ?? 1))
+        .filter(result => !entry?.replacements?.length || playerAtGame(entry, result.game) === result.playerId)
+        .map(result => [result.game, result]));
       const times = new Map<string, number>();
       let playerBase = 0n;
       let playerBonus = 0n;

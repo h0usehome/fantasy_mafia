@@ -15,17 +15,24 @@ export async function createPoster(view: LobbyView, userId: string) {
   const columns = team.length === 1 ? 1 : Math.min(3, team.length);
   const canvas = document.createElement('canvas');
   canvas.width = 1080;
-  canvas.height = 330 + Math.ceil(team.length / columns) * 462;
+  const cover = await loadImage(tournament.cover);
+  const coverHeight = cover ? 230 : 0;
+  canvas.height = coverHeight + 330 + Math.ceil(team.length / columns) * 462;
   const context = canvas.getContext('2d');
   if (!context) throw new Error('Браузер не поддерживает создание постера');
   context.fillStyle = '#141013';
   context.fillRect(0, 0, canvas.width, canvas.height);
-  const cover = await loadImage(tournament.cover);
   if (cover) {
-    context.globalAlpha = 0.57;
-    context.drawImage(cover, 0, 0, 1080, 270);
-    context.globalAlpha = 1;
+    context.save();
+    context.beginPath();
+    context.rect(0, 0, 1080, coverHeight);
+    context.clip();
+    const scale = Math.max(1080 / cover.width, coverHeight / cover.height);
+    const width = cover.width * scale, height = cover.height * scale;
+    context.drawImage(cover, (1080 - width) / 2, (coverHeight - height) / 2, width, height);
+    context.restore();
   }
+  context.translate(0, coverHeight);
   context.fillStyle = '#f1a1a4';
   context.font = 'bold 28px system-ui';
   context.fillText('MAFIA / FANTASY', 52, 62);
