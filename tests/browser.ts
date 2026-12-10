@@ -190,6 +190,49 @@ try {
   await Promise.all([a, b].map(page => page.getByRole('button', { name: 'Драфт', exact: true }).waitFor()));
   assert.equal(await b.getByRole('button', { name: 'Выйти из лобби', exact: true }).count(), 0);
   await mobileWidth(b);
+  const phoneAdmin = await other.newPage();
+  await phoneAdmin.setViewportSize({ width: 320, height: 750 });
+  // Use the real demo persistence behind the catalog controls normally enabled in Telegram mode.
+  await phoneAdmin.route('**/api/admin', async route => {
+    const response = await route.fetch();
+    if (!response.ok()) { await route.fulfill({ response }); return; }
+    await route.fulfill({ response, json: { ...await response.json(), relational: true } });
+  });
+  await phoneAdmin.goto(origin + '/?page=my');
+  await phoneAdmin.getByLabel('Тестовый пользователь').selectOption('admin');
+  await phoneAdmin.goto(origin + '/?page=admin');
+  await phoneAdmin.getByLabel('Раздел администрирования').selectOption('abilities');
+  await phoneAdmin.getByLabel('Поиск по названию способности').fill('Хладнокровие');
+  assert.equal(await phoneAdmin.getByText('Хладнокровие', { exact: true }).count(), 1);
+  await phoneAdmin.getByRole('button', { name: 'Наборы', exact: true }).click();
+  await phoneAdmin.getByRole('button', { name: 'Создать набор' }).click();
+  await phoneAdmin.getByLabel('Название набора').fill('Мобильный набор');
+  await phoneAdmin.getByRole('button', { name: 'Выбрать из библиотеки' }).click();
+  await phoneAdmin.getByLabel('Поиск в библиотеке').fill('Хладнокровие');
+  await phoneAdmin.getByRole('checkbox', { name: 'Хладнокровие' }).check();
+  await phoneAdmin.getByRole('button', { name: 'Готово', exact: true }).click();
+  await phoneAdmin.getByLabel('Копии: Хладнокровие').fill('3');
+  await phoneAdmin.getByRole('button', { name: 'Новая способность', exact: true }).click();
+  const abilityDialog = phoneAdmin.getByRole('dialog');
+  await abilityDialog.getByLabel('Название', { exact: true }).fill('Мобильный бонус');
+  await abilityDialog.getByLabel('Что начислять').selectOption('positive_metric_multiplier');
+  await abilityDialog.getByLabel('Процент (%)').fill('20');
+  const abilityRequest = phoneAdmin.waitForRequest(request => request.method() === 'POST' && request.url().endsWith('/api/actions'));
+  await abilityDialog.getByRole('button', { name: 'Сохранить способность' }).click();
+  assert.equal((await abilityRequest).postDataJSON().ability.effect.amount, 0.2);
+  await phoneAdmin.getByLabel('Копии: Мобильный бонус, версия 1').waitFor();
+  assert.equal(await phoneAdmin.getByLabel('Название набора').inputValue(), 'Мобильный набор');
+  assert.equal(await phoneAdmin.getByLabel('Копии: Хладнокровие').inputValue(), '3');
+  await mobileWidth(phoneAdmin);
+  if (proof) await phoneAdmin.screenshot({ path: join(proof, 'catalog-mobile.png') });
+  await phoneAdmin.getByRole('button', { name: 'Сохранить набор', exact: true }).click();
+  await phoneAdmin.getByText('Мобильный набор', { exact: true }).click();
+  await phoneAdmin.getByText('Хладнокровие × 3', { exact: true }).waitFor();
+  await phoneAdmin.getByText('Мобильный бонус × 1', { exact: true }).waitFor();
+  await phoneAdmin.getByRole('button', { name: 'Библиотека', exact: true }).click();
+  await phoneAdmin.getByLabel('Поиск по названию способности').fill('Мобильный бонус');
+  await phoneAdmin.getByText('Мобильный бонус', { exact: true }).waitFor();
+  console.log('Mobile administration: searched, created an ability inside a set and saved both');
   assert.deepEqual(errors, []);
   console.log('Browser: registration, leaving and rejoining, saved readiness, automatic draft in two sessions, mobile width and PNG poster');
 } finally {

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
-import { ArrowLeft, ArrowRight, Check, ClipboardList, ImagePlus, LibraryBig, Plus, Swords, Trophy, UserRound, Users, X, Zap } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Check, ClipboardList, ImagePlus, LibraryBig, Plus, Search, Swords, Trophy, UserRound, Users, X, Zap } from 'lucide-react';
 import { api, imageSrc, uploadImage } from './api.ts';
 import { Empty, Modal, SectionTitle } from './common.tsx';
 import { bonusModes, formats, roleLabels, stages } from './model.ts';
@@ -45,6 +45,7 @@ export function AdminPanel({ home, data, refresh, mutate, openRoom }: {
   home: Home; data?: Admin; refresh: () => Promise<void>; mutate: Mutation; openRoom: (id: string) => void;
 }) {
   const [panel, setPanel] = useState<Panel>('tournaments');
+  const [catalogTab, setCatalogTab] = useState<'library' | 'sets'>('library');
   const [editor, setEditor] = useState<{ type: 'tournament' | 'player' | 'ability' | 'lobby'; id?: string }>();
   const [selected, setSelected] = useState<string>();
   const [archiveTarget, setArchiveTarget] = useState<Tournament>();
@@ -57,8 +58,8 @@ export function AdminPanel({ home, data, refresh, mutate, openRoom }: {
     setError(''); setStatus(''); setBusy(true);
     try {
       const result = await mutate(command);
-      await refresh();
-      setStatus('Изменения сохранены');
+      const refreshed = await refresh().then(() => true, () => false);
+      setStatus(refreshed ? 'Изменения сохранены' : 'Изменения сохранены. Обновите страницу, чтобы увидеть свежий список.');
       return result;
     } catch (error) { setError((error as Error).message); throw error; }
     finally { setBusy(false); }
@@ -68,11 +69,19 @@ export function AdminPanel({ home, data, refresh, mutate, openRoom }: {
   const tournaments = data.tournaments.filter(item => !item.deletedAt);
   const lobbies = (data.lobbies ?? home.lobbies).filter(room => tournaments.some(t => t.id === room.tournamentId));
   const currentLobbies = lobbies.filter(item => !('deletedAt' in item && item.deletedAt));
+  function selectPanel(id: Panel) {
+    setPanel(id); setEditor(undefined); setSelected(undefined); setQuery(''); setError(''); setStatus('');
+  }
   return <section className="admin">
     <h1>Администрирование</h1>
-    <div className="admin-nav">{links.map(([id, label, Icon]) => <button key={id} className={panel === id ? 'active' : ''} onClick={() => {
-      setPanel(id); setEditor(undefined); setSelected(undefined); setError(''); setStatus('');
-    }}><Icon size={17} />{label}</button>)}</div>
+    <div className="admin-section-picker"><Field title="Раздел администрирования">
+      <select value={panel} onChange={event => selectPanel(event.target.value as Panel)}>
+        {links.map(([id, label]) => <option value={id} key={id}>{label}</option>)}
+      </select>
+    </Field></div>
+    <nav className="admin-nav" aria-label="Разделы администрирования">{links.map(([id, label, Icon]) =>
+      <button key={id} className={panel === id ? 'active' : ''} aria-current={panel === id ? 'page' : undefined} onClick={() => selectPanel(id)}>
+        <Icon size={17} />{label}</button>)}</nav>
     <ErrorText message={error} />{status && <p className="success" role="status"><Check size={16} /> {status}</p>}
     {panel === 'tournaments' && <>
       {editor?.type === 'tournament' ? <Wizard key={editor.id ?? 'new'} original={tournaments.find(item => item.id === editor.id)}
@@ -121,10 +130,17 @@ export function AdminPanel({ home, data, refresh, mutate, openRoom }: {
         <strong>{item.nickname}{item.active === false ? ' · неактивен' : ''}</strong><span>{data.tournaments.filter(tournament => tournament.roster.some(entry => entry.playerId === item.id || entry.scoreIds?.includes(item.id)))
           .map(tournament => tournament.name).join(', ') || 'Без турниров'}</span>
         {global && <button className="secondary" onClick={() => setEditor({ type: 'player', id: item.id })}>Изменить</button>}</div>)}</div></>}
-    {panel === 'abilities' && <><SectionTitle title="Библиотека способностей">{global && <button className="primary" onClick={() => setEditor({ type: 'ability' })}><Plus size={17} /> Добавить способность</button>}</SectionTitle>
-      <div className="panel admin-list">{data.abilities.map(item => <div key={item.id}><strong>{item.name}{item.version ? ' · версия ' + item.version : ''}</strong><span>{item.description}</span>
-        {global && <button className="secondary" onClick={() => setEditor({ type: 'ability', id: item.id })}>{data.relational ? 'Новая версия' : 'Изменить'}</button>}</div>)}</div>
-      {data.relational && <SkillSets data={data} global={global} save={save} busy={busy} />}</>}
+    {panel === 'abilities' && <section className="admin-catalog">
+      {data.relational && <nav className="catalog-switch" aria-label="Способности и наборы">
+        <button type="button" aria-current={catalogTab === 'library' ? 'page' : undefined} onClick={() => setCatalogTab('library')}>Библиотека</button>
+        <button type="button" aria-current={catalogTab === 'sets' ? 'page' : undefined} onClick={() => setCatalogTab('sets')}>Наборы</button>
+      </nav>}
+      <div hidden={data.relational && catalogTab === 'sets'}>
+        <AbilityLibrary abilities={data.abilities} canEdit={global} versioned={data.relational}
+          edit={id => setEditor({ type: 'ability', id })} />
+      </div>
+      {data.relational && <div hidden={catalogTab !== 'sets'}><SkillSets data={data} global={global} save={save} busy={busy} /></div>}
+    </section>}
     {panel === 'users' && <><SectionTitle title="Пользователи" /><div className="panel admin-list">{data.people.map(item => <div key={item.id}>
       <strong>{item.name}</strong><span>{item.admin ? 'Администратор' : 'Участник'} · лобби: {data.membershipCounts[item.id] ?? 0}</span></div>)}</div></>}
     {panel === 'results' && <Results data={data} save={save} refresh={refresh} busy={busy} />}
@@ -135,7 +151,7 @@ export function AdminPanel({ home, data, refresh, mutate, openRoom }: {
       <PlayerForm original={data.players.find(item => item.id === editor.id)} busy={busy} save={async player => {
         await save({ type: 'savePlayer', player }); setEditor(undefined);
       }} /></Modal>}
-    {editor?.type === 'ability' && <Modal title={editor.id ? 'Настройка способности' : 'Новая способность'} close={() => setEditor(undefined)}>
+    {editor?.type === 'ability' && <Modal title={editor.id ? (data.relational ? 'Новая версия способности' : 'Настройка способности') : 'Новая способность'} close={() => { if (!busy) setEditor(undefined); }}>
       <AbilityForm original={data.abilities.find(item => item.id === editor.id)} busy={busy} relational={data.relational} save={async ability => {
         await save({ type: 'saveAbility', ability }); setEditor(undefined);
       }} /></Modal>}
@@ -187,11 +203,14 @@ function AbilityForm({ original, busy, save, roles, events, withName = true, rel
   const [image, setImage] = useState(original?.image ?? '');
   const [condition, setCondition] = useState<Ability['condition']>(original?.condition ?? 'win');
   const [effectType, setEffectType] = useState<AbilityEffect['type']>(original?.effect?.type ?? 'fixed_bonus');
+  const percent = effectType === 'positive_metric_multiplier';
+  const originalEffect = original?.effect;
   const options = condition === 'role' ? roles : events;
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const data = new FormData(event.currentTarget);
-    const effect: AbilityEffect | undefined = relational ? { type: effectType, amount: Number(data.get('amount')),
+    const amount = Number(data.get('amount'));
+    const effect: AbilityEffect | undefined = relational ? { type: effectType, amount: percent ? Number((amount / 100).toFixed(4)) : amount,
       metric: (text(data, 'metric') || undefined) as AbilityEffect['metric'], roles: data.getAll('effectRole').length
         ? data.getAll('effectRole') as AbilityEffect['roles'] : undefined,
       win: text(data, 'win') ? text(data, 'win') === 'win' : undefined, guess: (text(data, 'guess') || undefined) as AbilityEffect['guess'],
@@ -204,14 +223,19 @@ function AbilityForm({ original, busy, save, roles, events, withName = true, rel
   };
   return <form className="form" onSubmit={submit}>
     {withName && <Field title="Название"><input name="name" defaultValue={original?.name} required maxLength={100} /></Field>}
-    <Field title="Описание"><textarea name="description" defaultValue={original?.description} maxLength={1200} /></Field>
-    {relational ? <><Field title="Тип эффекта"><select value={effectType} onChange={event => setEffectType(event.target.value as AbilityEffect['type'])}>
-        <option value="fixed_bonus">Фиксированная прибавка</option><option value="positive_metric_multiplier">Доля положительного показателя</option></select></Field>
-      <Field title={effectType === 'fixed_bonus' ? 'Дополнительные баллы' : 'Коэффициент (0,15 означает 15%)'}>
-        <input name="amount" type="number" min="0" max="100" step="0.0001" defaultValue={original?.effect?.amount ?? 0.5} required /></Field>
-      {effectType === 'positive_metric_multiplier' && <Field title="Показатель"><select name="metric" defaultValue={original?.effect?.metric}>
+    <Field title="Описание для игроков"><textarea name="description" rows={2} defaultValue={original?.description} maxLength={1200} /></Field>
+    {relational ? <><div className="ability-effect-fields"><Field title="Что начислять"><select value={effectType} onChange={event => setEffectType(event.target.value as AbilityEffect['type'])}>
+        <option value="fixed_bonus">Фиксированные баллы</option><option value="positive_metric_multiplier">Процент от показателя</option></select></Field>
+      <Field title={percent ? 'Процент (%)' : 'Дополнительные баллы'}>
+        <input key={effectType} name="amount" type="number" min="0" max={percent ? 10000 : 100} step={percent ? '0.01' : '0.0001'}
+          defaultValue={originalEffect?.type === effectType ? Number(((originalEffect.amount ?? 0.5) * (percent ? 100 : 1)).toFixed(4)) : percent ? 15 : 0.5} required /></Field>
+      {percent && <Field title="Показатель"><select name="metric" defaultValue={originalEffect?.metric}>
         <option value="base_points">Баллы за победу</option><option value="judge_points">Баллы ведущих</option>
-        <option value="lh_points">ЛХ</option><option value="ci_points">Ci</option></select></Field>}
+        <option value="lh_points">ЛХ</option><option value="ci_points">Ci</option></select></Field>}</div>
+      <details className="ability-conditions" open={Boolean(originalEffect?.roles?.length || originalEffect?.win !== undefined ||
+        originalEffect?.guess || originalEffect?.pu !== undefined || originalEffect?.minJudge !== undefined)}>
+        <summary>Условия начисления</summary>
+        <p className="muted">Условия проверяются для каждой партии. Если выбрано несколько ролей, подходит любая из них.</p>
       <fieldset className="filters"><legend>Роли</legend>{Object.entries(roleLabels).map(([id, label]) =>
         <label key={id} className="check"><input type="checkbox" name="effectRole" value={id}
           defaultChecked={original?.effect?.roles?.some(role => role === id)} />{label}</label>)}</fieldset>
@@ -222,6 +246,7 @@ function AbilityForm({ original, busy, save, roles, events, withName = true, rel
         <Field title="ПУ"><select name="pu" defaultValue={original?.effect?.pu === undefined ? '' : original.effect.pu ? 'yes' : 'no'}>
           <option value="">Любая отметка</option><option value="yes">Есть</option><option value="no">Нет</option></select></Field>
         <Field title="Баллы ведущих от"><input name="judge" type="number" step="0.0001" defaultValue={original?.effect?.minJudge} /></Field></div>
+      </details>
       <label className="check"><input name="testOnly" type="checkbox" defaultChecked={original?.effect?.testOnly} />Только для тестовых турниров</label></>
       : <><Field title="Условие срабатывания"><select value={condition} onChange={event => setCondition(event.target.value as Ability['condition'])}>
       <option value="any">Участие</option><option value="win">Победа</option><option value="loss">Поражение</option>
@@ -362,30 +387,123 @@ function Rules({ roles, events, setRoles, setEvents }: { roles: string[]; events
     <Field title="Игровые события через запятую"><input defaultValue={events.join(', ')} onChange={event => setEvents(list(event.target.value))} /></Field>
     <p className="muted">Используйте эти названия в условиях способностей и при вводе результатов.</p></>;
 }
+function matchAbilities(abilities: Ability[], query: string) {
+  const search = query.trim().toLocaleLowerCase('ru');
+  return abilities.filter(item => item.name.toLocaleLowerCase('ru').includes(search))
+    .sort((a, b) => a.name.localeCompare(b.name, 'ru') || (b.version ?? 0) - (a.version ?? 0));
+}
+
+function AbilityLabel({ ability }: { ability: Ability }) {
+  const details = [ability.version && 'Версия ' + ability.version, ability.effect?.testOnly && 'Тестовая'].filter(Boolean);
+  return <span className="catalog-label"><strong>{ability.name}</strong>{details.length > 0 && <small>{details.join(' · ')}</small>}</span>;
+}
+
+function AbilityLibrary({ abilities, canEdit, versioned, edit }: {
+  abilities: Ability[]; canEdit: boolean; versioned?: boolean; edit: (id?: string) => void;
+}) {
+  const [query, setQuery] = useState('');
+  const visible = matchAbilities(abilities, query);
+  return <section>
+    <header className="catalog-heading"><h2>Библиотека способностей</h2>
+      {canEdit && <button className="primary" onClick={() => edit()}><Plus size={17} /> Новая способность</button>}
+    </header>
+    <label className="catalog-search"><Search size={17} /><input type="search" aria-label="Поиск по названию способности"
+      placeholder="Поиск по названию" value={query} onChange={event => setQuery(event.target.value)} /></label>
+    {visible.length > 0 ? <ul className="catalog-list">{visible.map(ability => <li key={ability.id}>
+      <div><AbilityLabel ability={ability} />{ability.description && <p>{ability.description}</p>}</div>
+      {canEdit && <button className="secondary" onClick={() => edit(ability.id)}>{versioned ? 'Новая версия' : 'Изменить'}</button>}
+    </li>)}</ul> : <Empty text={query.trim() ? 'Способности не найдены' : 'В библиотеке пока нет способностей'} />}
+  </section>;
+}
+
 function SkillSets({ data, save, busy, global }: { data: Admin; save: Mutation; busy: boolean; global: boolean }) {
   const [creating, setCreating] = useState(false);
-  const [copies, setCopies] = useState<Record<string, number>>({});
-  const [message, setMessage] = useState('');
-  return <section className="panel manage"><SectionTitle title="Наборы способностей">
-    {global && <button className="secondary" onClick={() => setCreating(!creating)}>{creating ? 'Скрыть форму' : 'Создать набор'}</button>}
-  </SectionTitle>
-    {(data.skillSets ?? []).map(set => <details key={set.id}><summary>{set.name} · версия {set.version}</summary>
-      <ul>{set.items.map(item => <li key={item.abilityId}>{data.abilities.find(ability => ability.id === item.abilityId)?.name} × {item.copies}</li>)}</ul>
-    </details>)}
-    {creating && <form className="form" onSubmit={event => {
-      event.preventDefault(); setMessage('');
-      const form = new FormData(event.currentTarget);
-      const items = Object.entries(copies).filter(([, count]) => count > 0).map(([abilityId, count]) => ({ abilityId, copies: count }));
-      void save({ type: 'saveSkillSet', name: text(form, 'name'), description: text(form, 'description'), items })
-        .then(() => { setCreating(false); setCopies({}); }).catch(error => setMessage(error.message));
-    }}><Field title="Название набора"><input required name="name" maxLength={100} /></Field>
-      <Field title="Описание"><textarea name="description" maxLength={1200} /></Field>
-      <div className="form-row">{data.abilities.map(item => <Field key={item.id} title={item.name + ' · версия ' + (item.version ?? 1)}>
-        <input type="number" min="0" max="60" value={copies[item.id] ?? 0} onChange={event => setCopies({ ...copies, [item.id]: Number(event.target.value) })} />
-      </Field>)}</div>
-      <ErrorText message={message} /><button className="primary" disabled={busy || !Object.values(copies).some(Boolean)}>Сохранить набор</button>
-    </form>}
+  return <section>
+    {creating ? <SkillSetEditor abilities={data.abilities} busy={busy} save={save} close={() => setCreating(false)} /> : <>
+      <header className="catalog-heading"><h2>Наборы способностей</h2>
+        {global && <button className="primary" onClick={() => setCreating(true)}><Plus size={17} /> Создать набор</button>}
+      </header>
+      {data.skillSets?.length ? <div className="catalog-sets">{data.skillSets.map(set => <details className="panel" key={set.id}>
+        <summary>{set.name}</summary>
+        <p>Версия {set.version} · {set.items.length} способностей · {set.items.reduce((sum, item) => sum + item.copies, 0)} копий{set.test ? ' · Тестовый набор' : ''}</p>
+        {set.description && <p>{set.description}</p>}
+        <ul>{set.items.map(item => <li key={item.abilityId}>{data.abilities.find(ability => ability.id === item.abilityId)?.name ?? 'Способность'} × {item.copies}</li>)}</ul>
+      </details>)}</div> : <Empty text="Пока нет наборов способностей" />}
+    </>}
   </section>;
+}
+
+function SkillSetEditor({ abilities, busy, save, close }: {
+  abilities: Ability[]; busy: boolean; save: Mutation; close: () => void;
+}) {
+  const [selected, setSelected] = useState<{ ability: Ability; copies: string }[]>([]);
+  const [picker, setPicker] = useState<'library' | 'new'>();
+  const [query, setQuery] = useState('');
+  const [error, setError] = useState('');
+  const limit = 100;
+  const total = selected.reduce((sum, item) => sum + Number(item.copies), 0);
+  const contains = (id: string) => selected.some(item => item.ability.id === id);
+  const remove = (id: string) => setSelected(items => items.filter(item => item.ability.id !== id));
+  function add(ability: Ability) {
+    setSelected(items => items.length >= limit || items.some(item => item.ability.id === ability.id)
+      ? items : [...items, { ability, copies: '1' }]);
+  }
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError('');
+    const form = new FormData(event.currentTarget);
+    const items = selected.map(({ ability, copies }) => ({ abilityId: ability.id, copies: Number(copies) }));
+    void save({ type: 'saveSkillSet', name: text(form, 'name'), description: text(form, 'description'), items })
+      .then(close).catch(error => setError(error.message));
+  }
+  const visible = matchAbilities(abilities, query);
+  return <>
+    <header className="catalog-heading"><h2>Новый набор</h2>
+      <button className="secondary" type="button" onClick={close} disabled={busy}><ArrowLeft size={16} /> К наборам</button>
+    </header>
+    <form className="form panel catalog-editor" onSubmit={submit}>
+      <Field title="Название набора"><input name="name" required maxLength={100} /></Field>
+      <div className="catalog-builder-heading">
+        <h3>Состав набора</h3>
+        <p role="status">Способностей: {selected.length} · копий: {total}</p>
+      </div>
+      <div className="catalog-actions">
+        <button type="button" className="secondary" disabled={busy} onClick={() => setPicker('library')}><LibraryBig size={16} /> Выбрать из библиотеки</button>
+        <button type="button" className="secondary" disabled={busy || selected.length >= limit} onClick={() => setPicker('new')}><Plus size={16} /> Новая способность</button>
+      </div>
+      {selected.length === 0 ? <p className="muted">Добавьте хотя бы одну способность.</p> : <ul className="catalog-list catalog-selection">{selected.map(({ ability, copies }) =>
+        <li key={ability.id}><AbilityLabel ability={ability} />
+          <label className="catalog-copies"><span>Копии</span><input type="number" min="1" max="60" required
+            aria-label={'Копии: ' + ability.name + (ability.version ? ', версия ' + ability.version : '')} value={copies}
+            onChange={event => setSelected(items => items.map(item => item.ability.id === ability.id ? { ...item, copies: event.target.value } : item))} /></label>
+          <button className="icon-button" type="button" aria-label={'Убрать ' + ability.name} onClick={() => remove(ability.id)}><X size={17} /></button>
+        </li>)}</ul>}
+      {selected.some(item => item.ability.effect?.testOnly) && <p className="muted">В составе есть тестовая способность. Набор будет доступен для тестовых турниров.</p>}
+      <Field title="Описание набора"><textarea name="description" rows={2} maxLength={1200} /></Field>
+      <ErrorText message={error} />
+      <button className="primary" disabled={busy || selected.length === 0}>Сохранить набор</button>
+    </form>
+    {picker === 'library' && <Modal title="Способности из библиотеки" close={() => setPicker(undefined)}>
+      <label className="catalog-search"><Search size={17} /><input type="search" aria-label="Поиск в библиотеке"
+        placeholder="Поиск по названию" value={query} onChange={event => setQuery(event.target.value)} /></label>
+      {visible.length ? <ul className="catalog-list catalog-picker-list">{visible.map(ability => {
+        const included = contains(ability.id);
+        return <li key={ability.id}><label><input type="checkbox" checked={included} disabled={!included && selected.length >= limit}
+          onChange={() => included ? remove(ability.id) : add(ability)} /><AbilityLabel ability={ability} /></label></li>;
+      })}</ul> : <Empty text="Нет подходящих способностей" />}
+      <div className="catalog-picker-footer"><span role="status">Выбрано: {selected.length} из {limit}</span>
+        <button className="primary" type="button" onClick={() => setPicker(undefined)}>Готово</button></div>
+    </Modal>}
+    {picker === 'new' && <Modal title="Новая способность для набора" close={() => { if (!busy) setPicker(undefined); }}>
+      <p>После сохранения карточка появится в наборе и в библиотеке.</p>
+      <AbilityForm busy={busy} relational save={async ability => {
+        const result = await save({ type: 'saveAbility', ability });
+        if (!result.id) throw new Error('Сервер не вернул идентификатор способности. Проверьте библиотеку.');
+        add({ ...ability, id: result.id, version: 1 });
+        setPicker(undefined);
+      }} />
+    </Modal>}
+  </>;
 }
 function readLobbyOptions(form: FormData) {
   return { mode: text(form, 'mode') as Mode, teamSize: text(form, 'teamSize') ? Number(form.get('teamSize')) : undefined,
