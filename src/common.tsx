@@ -42,7 +42,7 @@ export function AbilityCard({ ability, index, chosen, select, disabled }: {
 }) {
   return <article className={'ability-card ' + (chosen ? 'claimed' : '')}>
     <AbilityArt ability={ability} index={index} />
-    <div className="ability-copy"><strong>{ability.name}</strong><p>{ability.description}</p>
+    <div className="ability-copy"><strong>{ability.name}</strong>{ability.copy && ability.copy > 1 && <small>Копия {ability.copy}</small>}<p>{ability.description}</p>
       <span className="bonus">{ability.effect ? '+' + fmt(ability.effect.type === 'fixed_bonus' ? ability.effect.amount : ability.effect.amount * 100) + (ability.effect.type === 'fixed_bonus' ? ' б.' : '%') : (ability.bonus ? '+' + fmt(ability.bonus) + ' б.' : '') + (ability.multiplier > 1 ? ' ×' + fmt(ability.multiplier) : '')}</span>
       {ability.limit > 0 && <small> · до {ability.limit} раз</small>}
       {chosen && <p className="muted">Выбрано: {chosen}</p>}

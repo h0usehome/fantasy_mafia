@@ -5,6 +5,7 @@ import postgres from 'postgres';
 import { adminView, confirmImport, execute, homeView, planImport, parseCommand, viewLobby } from '../server/game.ts';
 import { postgresStore } from '../server/store.ts';
 import { playerSequence } from '../src/model.ts';
+import { calculateStandings } from '../src/scoring.ts';
 import type { Result } from '../src/model.ts';
 import type { Command } from '../server/game.ts';
 
@@ -47,6 +48,56 @@ test('PostgreSQL: два подключения, независимые драф
     const { id: tournament } = await run({ type: 'saveTournament', tournament: { ...template, test: true } });
     const { id: realTournament } = await run({ type: 'saveTournament', tournament: template });
     assert.ok(tournament && realTournament);
+    const secondSkill = await run({ type: 'saveAbility', ability: { name: name + ' fixed', image: '', description: '',
+      condition: 'any', key: '', limit: 0, bonus: 0, multiplier: 1, effect: { type: 'fixed_bonus', amount: 1 } } });
+    const sharedSet = await run({ type: 'saveSkillSet', name: name + ' shared', description: '',
+      items: [{ abilityId: skill.id!, copies: 20 }, { abilityId: secondSkill.id!, copies: 1 }] });
+    await run({ type: 'saveTournament', tournament: { ...template, id: realTournament, skillSetIds: [set.id!, sharedSet.id!] } });
+    const withoutSet = await run({ type: 'saveTournament', tournament: { ...template, name: name + ' without set', skillSetIds: [] } });
+    for (const mode of ['none', 'free'] as const) {
+      const { id: lobbyId } = await run({ type: 'createLobby', tournamentId: mode === 'none' ? withoutSet.id! : realTournament,
+        name: name + ' ' + mode, password: 'mode-pass', capacity: 2, mode, teamSize: 2,
+        skillSetId: mode === 'free' ? sharedSet.id : undefined });
+      assert.ok(lobbyId);
+      const beforeJoin = await second.read();
+      assert.throws(() => viewLobby(beforeJoin, lobbyId, beforeJoin.people[ordinary]), /Доступ/);
+      for (const id of [owner, ordinary]) await play(id, { type: 'join', lobbyId, password: 'mode-pass' });
+      const recruiting = await second.read();
+      const preview = viewLobby(recruiting, lobbyId, recruiting.people[ordinary]);
+      assert.equal(preview.lobby.mode, mode);
+      assert.equal(preview.players.length, 10);
+      assert.equal(preview.abilities.length, mode === 'free' ? 2 : 0);
+      assert.equal(preview.standings.length, 2);
+      assert.equal(preview.publishedGames, 0);
+      await run({ type: 'control', lobbyId, action: 'start' });
+      for (let i = 0; i < 4; i++) {
+        const state = await second.read();
+        const lobby = state.lobbies[lobbyId];
+        const userId = playerSequence(lobby, 10)[i];
+        await play(userId, { type: 'pick', lobbyId, phase: 'draft', itemId: ids[i], expectedTurn: lobby.turn, requestId: randomUUID() });
+      }
+      const picked = await second.read();
+      const lobby = picked.lobbies[lobbyId];
+      assert.equal(lobby.stage, 'confirmation');
+      assert.deepEqual(lobby.abilityPicks, []);
+      if (mode === 'free') {
+        const [one, two] = lobby.slots!;
+        for (const userId of [ordinary, owner]) {
+          const [first, second] = lobby.picks.filter(pick => pick.userId === userId).map(pick => pick.itemId);
+          const assign = { type: 'assign', lobbyId, confirm: true } as const;
+          await assert.rejects(play(userId, { ...assign, assignments: { [first]: [one.id], [second]: [one.id] } }), /повторы/);
+          await play(userId, { ...assign, assignments: { [first]: [one.id], [second]: [two.id] } });
+        }
+        const [{ total }] = await sql`select count(*)::int as total from fantasy_private.shared_skill_assignments where lobby_id = ${lobbyId}`;
+        assert.equal(total, 4);
+      } else for (const userId of [owner, ordinary]) await play(userId, { type: 'confirm', lobbyId });
+      await run({ type: 'control', lobbyId, action: 'begin' });
+      const final = await second.read();
+      assert.equal(final.lobbies[lobbyId].stage, 'playing');
+      const scoreboard = calculateStandings(final.tournaments[lobby.tournamentId], final.lobbies[lobbyId],
+        ids.slice(0, 4).map(playerId => ({ game: 1, playerId, role: 'civilian', base: 10, judge: 0, outcome: 'win', events: {} })), []);
+      assert.ok(scoreboard.every(row => row.base === 20 && (mode === 'free' ? row.bonus > 0 : row.bonus === 0)));
+    }
     await run({ type: 'assignAdmins', tournamentId: realTournament, users: [scoped] });
     const [a,b,c] = await Promise.all([tournament, tournament, realTournament].map((tournamentId, index) =>
       run({ type: 'createLobby', tournamentId, name: name + ' ' + index, password: 'local-game-password', capacity: 5, mode: 'exclusive',

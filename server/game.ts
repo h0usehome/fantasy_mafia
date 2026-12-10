@@ -48,6 +48,7 @@ const lobbyOptions = {
   teamSize: z.int().min(1).max(15).optional(), abilityCount: z.union([z.literal(1), z.literal(2)]).optional(),
   allowSpectators: z.boolean().optional(), skillSetId: id.optional(),
 };
+const lobbyMode = z.enum(['none', 'free', 'exclusive']);
 const room = { lobbyId: id };
 const previewSchema = z.object({ tournamentId: id, games: z.array(z.int().min(1).max(100)).min(1).max(100),
   rows: z.array(gameResult).max(300) });
@@ -74,9 +75,9 @@ const commandSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('saveAbility'), ability: ability.omit({ id: true }).extend({ id: id.optional() }) }),
   z.object({ type: z.literal('saveTournament'), tournament: configuration }),
   z.object({ type: z.literal('createLobby'), tournamentId: id, name: label, password: z.string().min(4).max(100),
-    capacity: z.int().min(2).max(30), mode: z.enum(['free', 'exclusive']), ...lobbyOptions }),
+    capacity: z.int().min(2).max(30), mode: lobbyMode, ...lobbyOptions }),
   z.object({ type: z.literal('configureLobby'), ...room, password: z.string().min(4).max(100).optional(), name: label.optional(),
-    capacity: z.int().min(2).max(30).optional(), ...lobbyOptions }),
+    capacity: z.int().min(2).max(30).optional(), mode: lobbyMode.optional(), ...lobbyOptions }),
   z.object({ type: z.literal('cancelLobby'), ...room, name: label }),
   z.object({ type: z.literal('deleteLobby'), ...room, name: label }),
   z.object({ type: z.literal('archiveTournament'), tournamentId: id, name: label }),
@@ -161,7 +162,7 @@ export function viewLobby(state: State, lobbyId: string, me: Person): LobbyView 
     && item.standings[lobby.id] && (!lobby.resetAt || Date.parse(item.time) > Date.parse(lobby.resetAt))) : undefined;
   const results = active ? publication?.results ?? (state.relational ? [] : state.published[tournament.id] ?? []) : [];
   const standings = publication?.standings[lobby.id] ?? calculateStandings(tournament, lobby, results, visible && !state.relational ? state.adjustments : []);
-  const abilities = visible || manager ? (lobby.slots ?? tournament.abilities) : [];
+  const abilities = lobby.mode === 'none' ? [] : (lobby.slots ?? tournament.abilities);
   const people = lobby.members.map(userId => publicPerson(state.people[userId]));
   if (!visible && !manager) delete lobby.slots;
   if (spectator) {
@@ -260,7 +261,7 @@ function startPlayerDraft(state: State, lobby: Lobby, tournament: Tournament) {
   notifyTurn(state, lobby, tournament);
 }
 function afterPlayers(state: State, lobby: Lobby, tournament: Tournament) {
-  lobby.stage = (lobby.abilityCount ?? tournament.abilityCount) ? 'abilities' : 'confirmation';
+  lobby.stage = (lobby.abilityCount ?? tournament.abilityCount) && !(state.relational && lobby.mode === 'free') ? 'abilities' : 'confirmation';
   if (lobby.stage === 'abilities') {
     if (lobby.mode === 'exclusive') lobby.abilityOrder = shuffle(lobby.members);
     tell(state, lobby, 'Начался выбор способностей');
@@ -296,27 +297,38 @@ function normalizedStandings(rows: ReturnType<typeof calculateStandings>) {
     .sort((a, b) => a.userId.localeCompare(b.userId));
 }
 function configureLobby(state: State, lobby: State['lobbies'][string], tournament: Tournament, options: {
-  name?: string; capacity?: number; teamSize?: number; abilityCount?: 1 | 2; skillSetId?: string; allowSpectators?: boolean;
+  name?: string; capacity?: number; teamSize?: number; abilityCount?: 1 | 2; skillSetId?: string; allowSpectators?: boolean; mode?: Lobby['mode'];
 }) {
   const capacity = options.capacity ?? lobby.capacity;
   const teamSize = options.teamSize ?? lobby.teamSize ?? Math.floor(tournament.size / capacity);
-  const count = options.abilityCount ?? lobby.abilityCount ?? 1;
-  const setId = options.skillSetId ?? lobby.skillSetId ?? tournament.skillSetIds?.find(id => tournament.test || !state.skillSets?.[id]?.test);
+  const mode = options.mode ?? lobby.mode;
+  const count = mode === 'none' ? 0 : options.abilityCount ?? (lobby.abilityCount || 1);
+  const setId = mode === 'none' ? undefined : options.skillSetId ?? lobby.skillSetId ?? tournament.skillSetIds?.find(id => tournament.test || !state.skillSets?.[id]?.test);
   const set = setId ? state.skillSets?.[setId] : undefined;
-  requireGame(set?.active && tournament.skillSetIds?.includes(set.id), 'Выберите набор способностей турнира');
-  const slots = set.items.flatMap(({ abilityId, copies }) => Array.from({ length: copies }, (_, index) => {
-    const copy = index + 1;
-    return lobby.slots?.find(slot => lobby.skillSetId === set.id && slot.versionId === abilityId && slot.copy === copy)
-      ?? { ...state.abilities[abilityId], id: stableId(lobby.id, set.id, abilityId, String(copy)), copy, versionId: abilityId };
-  }));
-  requireGame(capacity >= lobby.members.length && teamSize > 0 && capacity * teamSize <= tournament.size
-    && slots.length >= capacity * teamSize * count, 'Для заданных размеров не хватает игроков или копий способностей');
-  requireGame(tournament.test || !set.test && slots.every(slot => !slot.effect?.testOnly), 'Выберите набор для реального турнира');
-  if (capacity !== lobby.capacity || teamSize !== lobby.teamSize || count !== lobby.abilityCount || set.id !== lobby.skillSetId) {
+  requireGame(mode === 'none' || (set?.active && tournament.skillSetIds?.includes(set.id)), 'Выберите набор способностей турнира');
+  const distinctSkills = new Set<string>();
+  const entries = mode === 'free' ? set?.items.toSorted((left, right) =>
+    (state.abilities[right.abilityId].version ?? 0) - (state.abilities[left.abilityId].version ?? 0)) : set?.items;
+  const slots = entries?.flatMap(({ abilityId, copies }) => {
+    const ability = state.abilities[abilityId];
+    const skillId = ability.skillId ?? abilityId;
+    if (mode === 'free' && distinctSkills.has(skillId)) return [];
+    distinctSkills.add(skillId);
+    return Array.from({ length: mode === 'free' ? 1 : copies }, (_, index) => {
+      const copy = index + 1;
+      return lobby.slots?.find(slot => lobby.skillSetId === setId && slot.versionId === abilityId && slot.copy === copy)
+        ?? { ...ability, id: stableId(lobby.id, setId!, abilityId, String(copy)), copy, versionId: abilityId };
+    });
+  }) ?? [];
+  requireGame(capacity >= lobby.members.length && teamSize > 0 && capacity * teamSize <= tournament.size, 'Не хватает игроков для заданного размера лобби');
+  requireGame(slots.length >= (mode === 'exclusive' ? capacity : 1) * teamSize * count,
+    mode === 'free' ? 'В наборе не хватает разных способностей для одной команды' : 'В наборе не хватает копий способностей для драфта');
+  requireGame(tournament.test || (!set?.test && slots.every(slot => !slot.effect?.testOnly)), 'Выберите набор для реального турнира');
+  if (capacity !== lobby.capacity || teamSize !== lobby.teamSize || count !== lobby.abilityCount || setId !== lobby.skillSetId || mode !== lobby.mode) {
     lobby.ready = [];
   }
-  Object.assign(lobby, { name: options.name ?? lobby.name, capacity, teamSize, abilityCount: count,
-    skillSetId: set.id, slots, allowSpectators: options.allowSpectators ?? lobby.allowSpectators, allowReassignment: true });
+  Object.assign(lobby, { name: options.name ?? lobby.name, capacity, teamSize, abilityCount: count, mode,
+    skillSetId: setId, slots, allowSpectators: options.allowSpectators ?? lobby.allowSpectators, allowReassignment: true });
 }
 function testLobby(state: State, actor: Person, lobby: Lobby, tournament: Tournament, action: 'fill' | 'reset' | 'auto') {
   if (action === 'fill') {
@@ -350,10 +362,11 @@ function testLobby(state: State, actor: Person, lobby: Lobby, tournament: Tourna
     }
     if (lobby.stage === 'confirmation') for (const userId of lobby.members) {
       if (!state.people[userId]?.test || lobby.confirmed.includes(userId)) continue;
-      const picks = lobby.abilityPicks.filter(pick => pick.userId === userId);
+      const available = lobby.mode === 'free' ? (lobby.slots ?? tournament.abilities).map(item => item.id)
+        : lobby.abilityPicks.filter(pick => pick.userId === userId).map(pick => pick.itemId);
       const count = lobby.abilityCount ?? tournament.abilityCount;
       const assignments = Object.fromEntries(lobby.picks.filter(pick => pick.userId === userId).map((pick, index) => [
-        pick.itemId, picks.slice(index * count, (index + 1) * count).map(skill => skill.itemId),
+        pick.itemId, available.slice(index * count, (index + 1) * count),
       ]));
       execute(state, actor, { type: 'assign', lobbyId: lobby.id, actingUserId: userId, assignments, confirm: true });
     }
@@ -517,7 +530,7 @@ export function execute(state: State, user: Person, command: Command): Effect {
       requireGame(lobby.allowReassignment !== false || !lobby.confirmed.includes(user.id), 'Распределение уже подтверждено');
       const slots = lobby.picks.filter(pick => pick.userId === user.id).map(pick => pick.itemId);
       const selected = Object.values(command.assignments).flat();
-      const allowed = lobby.mode === 'free' ? tournament.abilities.map(item => item.id)
+      const allowed = lobby.mode === 'free' ? (lobby.slots ?? tournament.abilities).map(item => item.id)
         : lobby.abilityPicks.filter(pick => pick.userId === user.id).map(pick => pick.itemId);
       requireGame(Object.entries(command.assignments).every(([slot, items]) => slots.includes(slot) && items.length <= (lobby.abilityCount ?? tournament.abilityCount))
         && unique(selected) && selected.every(item => allowed.includes(item)), 'Проверьте доступные способности и повторы');
@@ -624,9 +637,10 @@ export function execute(state: State, user: Person, command: Command): Effect {
     const tournament = getTournament(state, command.tournamentId);
     requireGame(tournament.status !== 'completed' && command.capacity <= tournament.size, 'Проверьте статус турнира и вместимость лобби');
     changedId = randomUUID();
-    const created = newLobby(changedId, tournament.id, command.name, command.capacity, state.relational ? 'exclusive' : command.mode, command.password);
+    const created = newLobby(changedId, tournament.id, command.name, command.capacity, command.mode, command.password);
     state.lobbies[changedId] = { ...created, createdBy: actor.id, inviteActive: true };
     if (state.relational) configureLobby(state, state.lobbies[changedId], tournament, command);
+    else if (command.mode === 'none') state.lobbies[changedId].abilityCount = 0;
     detail = command.name;
   }
   if (type === 'configureLobby' && lobby && context) {

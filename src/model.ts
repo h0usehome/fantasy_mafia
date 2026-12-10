@@ -9,7 +9,8 @@ export const stages = {
   completed: 'Турнир завершён',
 } as const;
 export type Stage = keyof typeof stages;
-export type Mode = 'free' | 'exclusive';
+export type Mode = 'none' | 'free' | 'exclusive';
+export const bonusModes: Record<Mode, string> = { none: 'Без бонусов', free: 'Повторы между командами', exclusive: 'Драфт бонусов' };
 export type TournamentStatus = 'upcoming' | 'active' | 'completed';
 export type NotificationType = 'new_tournament' | 'draft_turn' | 'standings_update' | 'final_results';
 export const defaultNotifications: Record<NotificationType, boolean> = {

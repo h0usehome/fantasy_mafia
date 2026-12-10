@@ -139,12 +139,13 @@ export async function persist(tx: TransactionSql, rows: Rows, before: State, aft
       await save('lobby_invites', { lobby_id: id, password_hash: lobby.passwordHash, is_active: lobby.inviteActive ?? true,
         expires_at: lobby.inviteExpires ?? null }, ['lobby_id']);
     }
-    if (lobby.skillSetId) {
+    if (lobby.teamSize !== undefined && lobby.abilityCount !== undefined) {
       const oldSlots = new Set((previous?.slots ?? []).map(slot => slot.id));
       const nextSlots = new Set((lobby.slots ?? []).map(slot => slot.id));
       for (const slot of oldSlots) if (!nextSlots.has(slot)) await remove('lobby_skill_slots', { id: slot });
-      await save('lobby_settings', { lobby_id: id, tournament_id: lobby.tournamentId, skill_set_id: lobby.skillSetId,
-        players_per_team: lobby.teamSize, skills_per_player: lobby.abilityCount, allow_skill_reassignment: lobby.allowReassignment ?? true }, ['lobby_id']);
+      await save('lobby_settings', { lobby_id: id, tournament_id: lobby.tournamentId, skill_set_id: lobby.skillSetId ?? null,
+        bonus_mode: lobby.mode, players_per_team: lobby.teamSize, skills_per_player: lobby.abilityCount,
+        allow_skill_reassignment: lobby.allowReassignment ?? true }, ['lobby_id']);
       for (const slot of lobby.slots ?? []) if (!oldSlots.has(slot.id)) await save('lobby_skill_slots', {
         id: slot.id, lobby_id: id, skill_set_id: lobby.skillSetId, skill_version_id: slot.versionId, copy_number: slot.copy,
       }, ['id'], false);
@@ -168,7 +169,8 @@ export async function persist(tx: TransactionSql, rows: Rows, before: State, aft
         joined_at: iso(Date.now()) }, ['id']);
     }
     const lineupsChanged = !isDeepStrictEqual([lobby.assignments, lobby.picks], [previous?.assignments, previous?.picks]);
-    if (lineupsChanged) await remove('player_skill_assignments', { lobby_id: id });
+    const assignmentsTable = lobby.mode === 'free' ? 'shared_skill_assignments' : 'player_skill_assignments';
+    if (lineupsChanged) await remove(assignmentsTable, { lobby_id: id });
     const drafts = rows.drafts.filter(row => row.lobby_id === id);
     for (const phase of [
       { kind: 'players', table: 'draft_player_picks', order: playerSequence(lobby, tournament.size),
@@ -233,8 +235,8 @@ export async function persist(tx: TransactionSql, rows: Rows, before: State, aft
           slot_number: i + 1, player_id: pick.itemId }, ['lobby_id', 'member_id', 'slot_number']);
         const abilities = lobby.assignments[userId]?.[pick.itemId] ?? [];
         for (const [j, skill] of abilities.entries()) {
-          await save('player_skill_assignments', { lobby_id: id, member_id: member, player_slot_number: i + 1,
-            skill_slot_id: skill, assignment_number: j + 1 }, ['lobby_id', 'skill_slot_id']);
+          await save(assignmentsTable, { lobby_id: id, member_id: member, player_slot_number: i + 1,
+            skill_slot_id: skill, assignment_number: j + 1 }, lobby.mode === 'free' ? ['lobby_id', 'member_id', 'skill_slot_id'] : ['lobby_id', 'skill_slot_id']);
         }
       }
     }

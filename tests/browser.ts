@@ -94,6 +94,12 @@ try {
   console.log('Independent browser clients: live picks in both directions, offline recovery, and persistence after reload');
 
   await a.goto(origin + '/?page=history&lobby=archive-table');
+  const standings = a.getByRole('table', { name: 'Общий зачёт' });
+  await standings.getByRole('columnheader', { name: 'Баллы за игру' }).waitFor();
+  const ownRow = standings.getByRole('button', { name: /Твоя команда/ });
+  await ownRow.click();
+  assert.equal(await ownRow.getAttribute('aria-expanded'), 'true');
+  await standings.getByText('Начисления по партиям').first().waitFor();
   await a.getByRole('button', { name: 'Моя команда', exact: true }).click();
   const exported = a.waitForEvent('download');
   await a.getByRole('button', { name: 'Постер команды' }).click();
@@ -123,6 +129,7 @@ try {
   await a.getByLabel('Название лобби').fill('Тестовый стол');
   await a.getByLabel('Вместимость').fill('2');
   await a.getByLabel('Пароль для вступления').fill('demo-pass');
+  await a.getByLabel('Режим бонусов').selectOption('none');
   await a.getByRole('button', { name: 'Создать лобби' }).click();
   await a.getByText('Тестовый стол', { exact: true }).waitFor();
   await a.goto(origin + '/?page=tournaments');
@@ -149,6 +156,15 @@ try {
   await b.getByRole('heading', { name: 'Участники лобби' }).waitFor();
   await b.reload();
   await b.getByRole('heading', { name: 'Участники лобби' }).waitFor();
+  assert.equal(await b.getByRole('button', { name: 'Бонусы', exact: true }).count(), 0);
+  await b.getByRole('button', { name: 'Игроки', exact: true }).click();
+  await b.getByRole('heading', { name: 'Игроки турнира' }).waitFor();
+  assert.equal(await b.locator('.players-grid article').count(), 10);
+  await b.getByRole('button', { name: 'Таблица', exact: true }).click();
+  const preview = b.getByRole('table', { name: 'Общий зачёт' });
+  assert.equal(await preview.getByRole('row').count(), 3);
+  assert.ok((await preview.getByRole('cell').allTextContents()).every(value => value.trim() === '—'));
+  await b.getByRole('button', { name: 'Лобби', exact: true }).click();
   await mobileWidth(b);
   await a.locator('.lobby-tile').filter({ hasText: 'Тестовый стол' }).getByRole('button', { name: 'Открыть лобби' }).click();
   await a.getByRole('heading', { name: 'Участники лобби' }).waitFor();

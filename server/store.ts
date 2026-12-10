@@ -48,6 +48,8 @@ export async function postgresStore(url: string): Promise<Store> {
     await sql`select id from fantasy_private.result_imports limit 0`;
     await sql`select t.deleted_at, l.deleted_at from fantasy_private.tournaments t cross join fantasy_private.lobbies l limit 0`;
     await sql`select is_ready from fantasy_private.lobby_members limit 0`;
+    await sql`select bonus_mode from fantasy_private.lobby_settings limit 0`;
+    await sql`select skill_slot_id from fantasy_private.shared_skill_assignments limit 0`;
   } catch (error) {
     await sql.end();
     throw error;

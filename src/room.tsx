@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, ArrowRight, CalendarDays, Check, ChevronRight, Clock3, Download, Flag, ListOrdered, LogOut, Medal, Pause, Search, Share2, Swords, Trophy, Users, Zap } from 'lucide-react';
-import { abilitySequence, playerSequence, stages } from './model.ts';
+import { abilitySequence, bonusModes, playerSequence, stages } from './model.ts';
 import type { Assignment, LobbyView, Person, TournamentPlayer } from './model.ts';
 import type { Command } from '../server/game.ts';
 import { AbilityCard, Avatar, Empty, fmt, Modal, personName, SectionTitle, shortDate } from './common.tsx';
@@ -8,7 +8,7 @@ import { imageSrc, shareInTelegram } from './api.ts';
 import { createPoster } from './poster.ts';
 
 type Mutate = (command: Command) => Promise<unknown>;
-type RoomTab = 'game' | 'team' | 'standings' | 'history' | 'teams';
+type RoomTab = 'game' | 'team' | 'standings' | 'history' | 'teams' | 'players' | 'bonuses';
 
 export function Room({ view, me, mutate, online, back, onLeave }: {
   view: LobbyView; me: Person; mutate: Mutate; online: boolean; back: () => void; onLeave: () => void;
@@ -21,21 +21,41 @@ export function Room({ view, me, mutate, online, back, onLeave }: {
     : abilitySequence(lobby, tournament.abilityCount)[lobby.abilityPicks.length]) : '';
   const playing = lobby.stage === 'playing' || lobby.stage === 'completed';
   const member = lobby.members.includes(me.id);
-  const panel = tab === 'game' && playing ? 'standings' : tab;
+  const recruiting = lobby.stage === 'recruiting';
+  const hasBonuses = (lobby.abilityCount ?? tournament.abilityCount) > 0;
+  const tabs: [RoomTab, string][] = [];
+  if (recruiting) {
+    tabs.push(['game', 'Лобби']);
+    if (member) {
+      tabs.push(['players', 'Игроки']);
+      if (hasBonuses) tabs.push(['bonuses', 'Бонусы']);
+      tabs.push(['standings', 'Таблица']);
+    }
+  } else {
+    if (!playing) tabs.push(['game', isDraft ? 'Драфт' : 'Состав']);
+    if (!playing && member && !isLineup) tabs.push(['team', 'Моя команда']);
+    tabs.push(['standings', 'Таблица']);
+    if (playing) {
+      tabs.push(['teams', 'Составы']);
+      if (member) tabs.push(['team', 'Моя команда']);
+    }
+    if (!view.spectator) tabs.push(['history', 'История пиков']);
+  }
+  const panel = tabs.some(([id]) => id === tab) ? tab : tabs[0][0];
   return <>
     <button className="crumb" onClick={back}><ArrowLeft size={14} /> Мои фэнтези <ChevronRight size={13} /><span>{lobby.name}</span></button>
-    <header className="arena"><img className="cover-photo" src={imageSrc(tournament.cover || '/media/arena.webp')} alt="" />
+    <header className={'arena' + (isDraft || isLineup ? ' arena-compact' : '')}><img className="cover-photo" src={imageSrc(tournament.cover || '/media/arena.webp')} alt="" />
       <div className="arena-content">
         <div className={'hero-status ' + (lobby.paused ? 'paused' : '')}><span />{lobby.paused ? 'Драфт на паузе' : stages[lobby.stage]}</div>
         <h1>{tournament.name}</h1>
         <div className="arena-meta"><span><Trophy size={16} /> {lobby.name}</span><span><Users size={16} /> {lobby.members.length} из {lobby.capacity}</span>
-          <span><CalendarDays size={16} /> {shortDate(tournament.start)}{tournament.start !== tournament.end && tournament.end ? ' – ' + shortDate(tournament.end) : ''}</span></div>
+          <span><CalendarDays size={16} /> {shortDate(tournament.start)}{tournament.start !== tournament.end && tournament.end ? ' – ' + shortDate(tournament.end) : ''}</span>
+          <span><Zap size={16} /> {hasBonuses ? bonusModes[lobby.mode] : bonusModes.none}</span></div>
       </div>
     </header>
     <div className="room-tabs" aria-label="Разделы лобби">
-      {(!playing ? [['game', isDraft ? 'Драфт' : isLineup ? 'Способности' : 'Лобби'], ['team', 'Моя команда'], ['standings', 'Таблица'], ['history', 'История пиков']]
-        : [['standings', 'Таблица'], ['teams', 'Составы'], ['team', 'Моя команда'], ...(!view.spectator ? [['history', 'История пиков']] : [])]).filter(([id]) => member || id !== 'team').map(([id, title]) =>
-        <button key={id} className={panel === id ? 'selected' : ''} onClick={() => setTab(id as RoomTab)}>{title}</button>)}
+      {tabs.map(([id, title]) =>
+        <button key={id} className={panel === id ? 'selected' : ''} aria-current={panel === id ? 'page' : undefined} onClick={() => setTab(id)}>{title}</button>)}
     </div>
     {panel === 'game' && isDraft && <Draft key={lobby.stage} view={view} me={me} current={current} online={online} mutate={mutate} />}
     {panel === 'game' && isLineup && (member
@@ -43,7 +63,11 @@ export function Room({ view, me, mutate, online, back, onLeave }: {
       : <LobbyTeams view={view} />)}
     {panel === 'game' && lobby.stage === 'recruiting' && <LobbyCheckIn view={view} me={me}
       member={member && !me.test} mutate={mutate} online={online} onLeave={onLeave} />}
-    {panel === 'team' && <Team view={view} me={me} edit={isLineup ? () => setTab('game') : undefined} />}
+    {panel === 'players' && <section><SectionTitle title="Игроки турнира" detail={view.players.length + ' в пуле драфта'} />
+      <div className="players-grid">{view.players.map(player => <PlayerCard key={player.slot} player={player} />)}</div></section>}
+    {panel === 'bonuses' && <section><SectionTitle title="Бонусы в лобби" detail={bonusModes[lobby.mode]} />
+      <div className="abilities-grid">{view.abilities.map((ability, index) => <AbilityCard key={ability.id} ability={ability} index={index} />)}</div></section>}
+    {panel === 'team' && <Team view={view} me={me} />}
     {panel === 'standings' && <Standings view={view} me={me} />}
     {panel === 'history' && !view.spectator && <History view={view} />}
     {panel === 'teams' && <LobbyTeams view={view} />}
@@ -189,12 +213,12 @@ function Draft({ view, me, current, online, mutate }: {
   </>;
 }
 
-function PlayerCard({ player, chosen, enabled, select }: { player: TournamentPlayer; chosen?: string; enabled: boolean; select: () => void }) {
+function PlayerCard({ player, chosen, enabled, select }: { player: TournamentPlayer; chosen?: string; enabled?: boolean; select?: () => void }) {
   return <article className={'player-card ' + (chosen ? 'picked' : '')}>
     <div className="player-photo">{player.image ? <img src={imageSrc(player.image)} alt="" /> : <span>{player.nickname[0]}</span>}
       {chosen && <div className="taken"><Check size={13} /> Выбран</div>}</div>
     <div className="player-info"><h3>{player.nickname}</h3>{player.note && <span>{player.note}</span>}
-      {chosen ? <div className="picked-by">{chosen}</div> :
+      {chosen ? <div className="picked-by">{chosen}</div> : select &&
         <button className="pick-button" aria-label={'Выбрать ' + player.nickname} disabled={!enabled} onClick={select}>Выбрать <ArrowRight size={15} /></button>}</div>
   </article>;
 }
@@ -227,11 +251,13 @@ function Lineup({ view, me, mutate, online }: { view: LobbyView; me: Person; mut
   const [draft, setDraft] = useState<Assignment>(assigned);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [slotPicker, setSlotPicker] = useState<{ slot: string; nickname: string; index: number }>();
   const team = lobby.picks.filter(pick => pick.userId === me.id).map(pick => players.find(player => player.slot === pick.itemId)!);
   const allowed = lobby.mode === 'free' ? abilities : abilities.filter(ability => lobby.abilityPicks.some(pick => pick.userId === me.id && pick.itemId === ability.id));
   const confirmed = lobby.confirmed.includes(me.id);
   const dirty = JSON.stringify(draft) !== JSON.stringify(assigned);
-  const ready = team.every(player => (draft[player.slot]?.filter(Boolean).length ?? 0) === (lobby.abilityCount ?? tournament.abilityCount));
+  const count = lobby.abilityCount ?? tournament.abilityCount;
+  const ready = team.every(player => (draft[player.slot]?.filter(Boolean).length ?? 0) === count);
   function change(slot: string, index: number, value: string) {
     setDraft(current => {
       const next = structuredClone(current);
@@ -255,28 +281,45 @@ function Lineup({ view, me, mutate, online }: { view: LobbyView; me: Person; mut
     finally { setBusy(false); }
   }
   return <section>
-    <SectionTitle title="Способности команды" detail={lobby.mode === 'free' ? 'До общего подтверждения назначения видны вам и администратору.' : 'Распределите способности, полученные на драфте.'}>
+    <SectionTitle title="Мой состав" detail={!count ? 'Проверьте игроков и подтвердите состав.' : lobby.mode === 'free'
+      ? 'Выберите бонусы под фото. Каждый бонус можно взять один раз.' : 'Распределите бонусы, полученные на драфте.'}>
       <span className="badge">{lobby.confirmed.length}/{lobby.members.length} подтвердили</span>
     </SectionTitle>
     <div className="lineup-grid">{team.map(player => <article className="lineup-card" key={player.slot}>
-      <img src={imageSrc(player.image || '/media/arena.webp')} alt="" /><div><h3>{player.nickname}</h3>
-        {Array.from({ length: lobby.abilityCount ?? tournament.abilityCount }, (_, i) => <label key={i}>Способность {i + 1}
-          <select value={draft[player.slot]?.[i] ?? ''} onChange={event => change(player.slot, i, event.target.value)}>
-            <option value="">Выберите способность</option>{allowed.map(ability => <option value={ability.id} key={ability.id}>{ability.name}{ability.copy && ability.copy > 1 ? ' · копия ' + ability.copy : ''}</option>)}
-          </select></label>)}</div></article>)}</div>
+      <div className="player-photo">{player.image ? <img src={imageSrc(player.image)} alt="" /> : <span>{player.nickname[0]}</span>}</div>
+      <div className="lineup-copy"><h3>{player.nickname}</h3>
+        {Array.from({ length: count }, (_, index) => {
+          const item = allowed.find(ability => ability.id === draft[player.slot]?.[index]);
+          const name = item ? item.name + (item.copy && item.copy > 1 ? ' · копия ' + item.copy : '') : 'Выбрать бонус';
+          return <button type="button" className={'lineup-slot ' + (item ? 'assigned' : '')} key={index}
+            aria-label={player.nickname + ' · бонус ' + (index + 1) + ' · ' + name}
+            onClick={() => setSlotPicker({ slot: player.slot, nickname: player.nickname, index })}>
+            <Zap size={16} /><span>{name}</span><ChevronRight size={15} /></button>;
+        })}</div></article>)}</div>
     {error && <p className="error" role="alert">{error}</p>}
     <div className="lineup-actions">
       {dirty && <button className="secondary" onClick={() => void save(false)} disabled={busy || !online}>Сохранить</button>}
       <button className="primary" onClick={() => void save(true)} disabled={!ready || busy || !online || confirmed && !dirty}>
         {confirmed && !dirty ? 'Состав подтверждён' : 'Подтвердить состав'}</button>
     </div>
-    {!!allowed.length && <><SectionTitle title="Доступные карточки" /><div className="abilities-grid">{allowed.map(item =>
-      <AbilityCard key={item.id} ability={item} index={abilities.indexOf(item)} />)}</div></>}
+    {slotPicker && <Modal title={'Бонус для ' + slotPicker.nickname} close={() => setSlotPicker(undefined)}>
+      <div className="abilities-grid bonus-picker">{allowed.map(item => {
+        const current = draft[slotPicker.slot]?.[slotPicker.index] === item.id;
+        const used = !current && Object.values(draft).some(items => items.includes(item.id));
+        return <AbilityCard key={item.id} ability={item} index={abilities.indexOf(item)}
+          chosen={current ? 'этот слот' : used ? 'в другом слоте' : undefined}
+          select={() => { change(slotPicker.slot, slotPicker.index, item.id); setSlotPicker(undefined); }} />;
+      })}</div>
+      {draft[slotPicker.slot]?.[slotPicker.index] && <div className="modal-actions"><button className="secondary" onClick={() => {
+        change(slotPicker.slot, slotPicker.index, ''); setSlotPicker(undefined);
+      }}>Снять бонус</button></div>}
+    </Modal>}
   </section>;
 }
 
-function Team({ view, me, edit }: { view: LobbyView; me: Person; edit?: () => void }) {
+function Team({ view, me }: { view: LobbyView; me: Person }) {
   const { lobby, players, standings, abilities, publishedGames } = view;
+  const hasBonuses = (lobby.abilityCount ?? view.tournament.abilityCount) > 0;
   const team = lobby.picks.filter(pick => pick.userId === me.id).map(pick => players.find(player => player.slot === pick.itemId)!);
   const score = standings.find(row => row.userId === me.id);
   const [error, setError] = useState('');
@@ -315,7 +358,7 @@ function Team({ view, me, edit }: { view: LobbyView; me: Person; edit?: () => vo
   }
   return <section>
     <SectionTitle title="Моя команда"  >
-      {team.length > 0 && <div className="button-row">{edit && <button className="secondary" onClick={edit}>Способности</button>}
+      {team.length > 0 && <div className="button-row">
         <button className="primary" disabled={busy} onClick={() => void poster(false)}><Download size={16} /> Постер команды</button>
         <button className="secondary" onClick={shareTeam}><Share2 size={16} /> В Telegram</button>
         {canShare && <button className="secondary" aria-label="Поделиться постером" disabled={busy} onClick={() => void poster(true)}><Share2 size={16} /></button>}</div>}
@@ -326,13 +369,13 @@ function Team({ view, me, edit }: { view: LobbyView; me: Person; edit?: () => vo
       <div className="team-metrics team-overview"><div><Trophy size={20} /><span>Результат</span><strong>{publishedGames ? fmt(score?.total ?? 0) : '—'}</strong></div>
         <div><Medal size={20} /><span>Место в лобби</span><strong>{publishedGames ? score?.place : '—'}</strong></div>
         <div><Flag size={20} /><span>Исходные</span><strong>{publishedGames ? fmt(score?.base ?? 0) : '—'}</strong></div>
-        <div><Zap size={20} /><span>Бонусы</span><strong>{publishedGames ? fmt(score?.bonus ?? 0) : '—'}</strong></div></div>
+        {hasBonuses && <div><Zap size={20} /><span>Бонусы</span><strong>{publishedGames ? fmt(score?.bonus ?? 0) : '—'}</strong></div>}</div>
       <div className="results-cards">{team.map(player => {
         const detail = score?.players.find(item => item.slot === player.slot);
         return <article className="result-card" key={player.slot}>
           <div className="player-photo">{player.image ? <img src={imageSrc(player.image)} alt="" /> : <span>{player.nickname.slice(0, 1)}</span>}</div><div className="result-copy"><h3>{player.nickname}</h3>
-          <p className="muted">{(lobby.assignments[me.id]?.[player.slot] ?? []).map(id => abilities.find(item => item.id === id)?.name).filter(Boolean).join(', ') || 'Способности не назначены'}</p>
-          <strong>{fmt(detail?.total ?? 0)} б.</strong> <span className="bonus">+{fmt(detail?.bonus ?? 0)} от способностей</span>
+          {hasBonuses && <p className="muted">{(lobby.assignments[me.id]?.[player.slot] ?? []).map(id => abilities.find(item => item.id === id)?.name).filter(Boolean).join(', ') || 'Бонусы не назначены'}</p>}
+          <strong>{publishedGames ? fmt(detail?.total ?? 0) + ' б.' : '—'}</strong> {hasBonuses && publishedGames > 0 && <span className="bonus">+{fmt(detail?.bonus ?? 0)} от бонусов</span>}
           {detail && detail.lines.length > 0 && <details><summary>Начисления</summary>{detail.lines.map(line => <div className="score-detail" key={line.game}>
             Игра {line.game} · база {fmt(line.base)} · судьи {fmt(line.judge)}
             {line.bonuses.map(item => <small key={item.name}> {item.name} +{fmt(item.points)}</small>)}</div>)}</details>}</div>
@@ -343,20 +386,37 @@ function Team({ view, me, edit }: { view: LobbyView; me: Person; edit?: () => vo
 }
 function Standings({ view, me }: { view: LobbyView; me: Person }) {
   const { lobby, people, publishedGames, standings, players, abilities } = view;
-  return <section><SectionTitle title="Турнирная таблица" detail={publishedGames ? 'Опубликовано игр: ' + publishedGames + (view.publication ? ' · версия ' + view.publication : '') : 'Баллы появятся после публикации результатов.'} />
-    {standings.length ? <div className="panel standings">
-      <div className="standing-row heading"><span>Место</span><span>Участник</span><span>Победы</span><span>Бонусы</span><span>Баллы</span></div>
-      {standings.map(score => <div key={score.userId} className={score.userId === me.id ? 'mine' : ''}><div className="standing-row">
-        <span className="place">{publishedGames ? String(score.place).padStart(2, '0') : '—'}</span>
-        <span className="standing-person"><Avatar person={people.find(person => person.id === score.userId)} index={lobby.members.indexOf(score.userId)} />{personName(people, score.userId)}</span>
-        <span>{score.wins}</span><span className="bonus">{fmt(score.bonus)}</span><strong>{fmt(score.total)}</strong></div>
-        {!!score.players.length && <details className="ranking-detail"><summary>Состав и начисления</summary>
-          {score.players.map(row => <div className="score-detail" key={row.slot}>
-            <b>{players.find(player => player.slot === row.slot)?.nickname}</b> · {fmt(row.total)} б.
-            {(lobby.assignments[score.userId]?.[row.slot] ?? []).map(id => abilities.find(item => item.id === id)?.name).filter(Boolean).map(name => <small key={name}>{name}</small>)}
-            {row.lines.map(line => <small key={line.game}>Игра {line.game}: исходные {fmt(line.source ?? (line.base + line.judge))}, способности {fmt(line.bonus)}
-              {line.bonuses.length ? ' (' + line.bonuses.map(item => item.name + ' +' + fmt(item.points)).join(', ') + ')' : ''}</small>)}</div>)}
-          {score.adjustments.map(item => <div className="score-detail" key={item.id}>{item.reason} · {fmt(item.points)} б.</div>)}</details>}</div>)}</div>
+  const [expanded, setExpanded] = useState<string[]>([]);
+  const points = (value: number) => publishedGames ? fmt(value) : '—';
+  const name = (slot: string) => players.find(player => player.slot === slot)?.nickname ?? 'Игрок';
+  return <section><SectionTitle title="Общий зачёт" detail={publishedGames ? 'Опубликовано игр: ' + publishedGames + (view.publication ? ' · версия ' + view.publication : '') : 'Баллы появятся после публикации результатов.'} />
+    {standings.length ? <table className="score-table" aria-label="Общий зачёт">
+      <colgroup><col /><col /><col /><col /></colgroup>
+      <thead><tr><th scope="col">Команда</th><th scope="col">Баллы за игру</th><th scope="col">Бонусные баллы</th><th scope="col">Сумма</th></tr></thead>
+      {standings.map(score => {
+        const open = expanded.includes(score.userId);
+        const content = <><span className="score-place">{publishedGames ? score.place : '—'}</span><span>{personName(people, score.userId)}
+          {score.userId === me.id && <small>Твоя команда</small>}</span></>;
+        return <tbody key={score.userId} className={score.userId === me.id ? 'mine' : ''}>
+          <tr className="score-team"><th scope="row">
+            {score.players.length ? <button className="score-toggle" type="button" aria-expanded={open} onClick={() => setExpanded(current =>
+              open ? current.filter(id => id !== score.userId) : [...current, score.userId])}>{content}<ChevronRight size={13} /></button>
+              : <span className="score-toggle">{content}</span>}</th>
+            <td>{points(score.base ?? score.total - score.bonus - score.adjustments.reduce((sum, item) => sum + item.points, 0))}</td>
+            <td>{points(score.bonus)}</td><td>{points(score.total)}</td>
+          </tr>
+          {open && score.players.map(row => <tr key={row.slot} className="score-player"><th scope="row">{name(row.slot)}</th>
+            <td>{points(row.base ?? row.total - row.bonus)}</td><td>{points(row.bonus)}</td><td>{points(row.total)}</td></tr>)}
+          {open && publishedGames > 0 && <tr className="score-detail-row"><td colSpan={4}><details>
+            <summary>Начисления по партиям</summary>
+            {score.players.map(row => <div className="score-detail" key={row.slot}><b>{name(row.slot)}</b>
+              {(lobby.assignments[score.userId]?.[row.slot] ?? []).map(id => <small key={id}>{abilities.find(item => item.id === id)?.name}</small>)}
+              {row.lines.map(line => <small key={line.game}>Игра {line.game} · за игру {fmt(line.source ?? (line.base + line.judge))} · бонусы {fmt(line.bonus)}
+                {line.bonuses.length ? ' (' + line.bonuses.map(item => item.name + ' +' + fmt(item.points)).join(', ') + ')' : ''}</small>)}</div>)}
+            {score.adjustments.map(item => <div className="score-detail" key={item.id}>{item.reason} · {fmt(item.points)} б.</div>)}
+          </details></td></tr>}
+        </tbody>;
+      })}</table>
       : <Empty text="Таблица появится после вступления участников" />}
   </section>;
 }

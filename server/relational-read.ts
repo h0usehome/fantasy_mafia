@@ -8,7 +8,7 @@ export const tables = [
   'users', 'admins', 'notification_settings', 'tournament_admins', 'players', 'skills', 'skill_versions',
   'skill_sets', 'skill_set_items', 'tournaments', 'tournament_players', 'tournament_settings', 'tournament_skill_sets',
   'lobbies', 'lobby_settings', 'lobby_members', 'lobby_invites', 'lobby_skill_slots', 'drafts', 'draft_turns',
-  'draft_player_picks', 'draft_skill_picks', 'fantasy_teams', 'fantasy_team_players', 'player_skill_assignments',
+  'draft_player_picks', 'draft_skill_picks', 'fantasy_teams', 'fantasy_team_players', 'player_skill_assignments', 'shared_skill_assignments',
   'tournament_games', 'player_game_results', 'score_adjustments', 'result_publications', 'lobby_standings',
   'fantasy_player_scores', 'lobby_join_attempts', 'notification_queue', 'notification_logs', 'audit_logs', 'scoring_rules', 'result_imports',
 ] as const;
@@ -133,7 +133,9 @@ export function materialize(rows: Rows): State {
       }));
     const assignments: Lobby['assignments'] = {};
     const players = same(rows.fantasy_team_players, 'lobby_id', id);
-    for (const item of same(rows.player_skill_assignments, 'lobby_id', id).sort((a, b) => a.assignment_number - b.assignment_number)) {
+    const mode = settings?.bonus_mode ?? 'exclusive';
+    const assignmentRows = mode === 'free' ? rows.shared_skill_assignments : rows.player_skill_assignments;
+    for (const item of same(assignmentRows, 'lobby_id', id).sort((a, b) => a.assignment_number - b.assignment_number)) {
       const player = players.find(player => player.member_id === item.member_id && player.slot_number === item.player_slot_number);
       if (player) ((assignments[userOf(item)] ??= {})[player.player_id] ??= []).push(item.skill_slot_id);
     }
@@ -141,10 +143,10 @@ export function materialize(rows: Rows): State {
     const members = same(rows.lobby_members, 'lobby_id', id).filter(member => member.status === 'active')
       .sort((a, b) => a.joined_at.localeCompare(b.joined_at));
     state.lobbies[id] = {
-      id, tournamentId: row.tournament_id, name: row.name, capacity: row.max_members, stage, cancelled: row.status === 'cancelled', deletedAt: row.deleted_at ?? undefined, mode: 'exclusive',
+      id, tournamentId: row.tournament_id, name: row.name, capacity: row.max_members, stage, cancelled: row.status === 'cancelled', deletedAt: row.deleted_at ?? undefined, mode,
       passwordHash: invite?.password_hash ?? '', inviteActive: invite?.is_active ?? false, inviteExpires: invite?.expires_at ?? undefined,
       allowSpectators: row.allow_spectators, allowReassignment: settings?.allow_skill_reassignment ?? true, resetAt: row.last_test_reset_at ?? undefined,
-      createdBy: row.created_by ?? undefined, teamSize: settings?.players_per_team, abilityCount: settings?.skills_per_player, skillSetId: settings?.skill_set_id,
+      createdBy: row.created_by ?? undefined, teamSize: settings?.players_per_team, abilityCount: settings?.skills_per_player, skillSetId: settings?.skill_set_id ?? undefined,
       members: members.map(member => member.user_id),
       ready: members.filter(member => member.is_ready).map(member => member.user_id),
       paused: drafts.some(draft => draft.status === 'paused'), turn: row.turn_revision, playerOrder: order('players'), abilityOrder: order('skills'),

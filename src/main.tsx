@@ -180,14 +180,15 @@ function App() {
             {roomError && <p className="error" role="alert">{roomError}</p>}
             {route.page === 'my' && <MyFantasy active={active} meId={me.id} open={id => go('my', id)} tour={() => go('tournaments')} />}
             {route.page === 'tournaments' && <Tournaments home={home} open={openLobby} />}
-            {route.page === 'profile' && <><h1 className="page-title">Профиль</h1><div className="panel profile-panel"><Avatar person={me} /><div><h2>{me.name}</h2>
+            {route.page === 'profile' && <section className="profile"><h1 className="page-title">Профиль</h1><div className="panel profile-panel"><Avatar person={me} /><div><h2>{me.name}</h2>
               <p>{me.admin ? 'Администратор' : 'Участник'}</p></div></div><div className="team-metrics">
                 <div><Swords size={20} /><span>Активные фэнтези</span><strong>{active.length}</strong></div>
                 <div><Flag size={20} /><span>Завершено</span><strong>{completed.length}</strong></div>
                 <div><Trophy size={20} /><span>Первые места</span><strong>{completed.filter(view => view.publishedGames && view.standings.find(score => score.userId === me.id)?.place === 1).length}</strong></div>
-              </div>{!home.demo && <Preferences key={JSON.stringify(me.notifications)} me={me} save={mutate} />}
-              {!!completed.length && <><SectionTitle title="Завершённые фэнтези" /><div className="lobby-cards">{completed.map(view =>
-                <LobbyTile key={view.lobby.id} view={view} meId={me.id} open={() => go('profile', view.lobby.id)} />)}</div></>}</>}
+              </div><SectionTitle title="История фэнтези" />{completed.length > 0 ? <div className="lobby-cards">{completed.map(view =>
+                <LobbyTile key={view.lobby.id} view={view} meId={me.id} open={() => go('profile', view.lobby.id)} />)}</div>
+                : <Empty text="Здесь появятся завершённые фэнтези" />}
+              {!home.demo && <Preferences key={JSON.stringify(me.notifications)} me={me} save={mutate} />}</section>}
             {route.page === 'admin' && (me.admin ? <Suspense fallback={<Empty text="Открываем админку…" />}><AdminPanel home={home} data={admin} refresh={refreshAdmin} mutate={mutate} openRoom={id => go('admin', id)} /></Suspense>
               : <Empty text="Для этого раздела нужны права администратора" />)}
           </>}

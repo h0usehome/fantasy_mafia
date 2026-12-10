@@ -65,7 +65,8 @@ test('пароль, лимит, вступление, смена участни�
   assert.throws(() => play(state, 'u2', { type: 'join', lobbyId, password: 'test-pass' }), /много попыток/);
   assert.equal(play(state, 'u1', { type: 'join', lobbyId, password: 'test-pass' }).error, undefined);
   assert.equal(homeView(state, state.people.u1, true).lobbies.find(item => item.id === lobbyId)?.joined, true);
-  assert.equal(homeView(state, state.people.u1, true).rooms.find(item => item.lobby.id === lobbyId)?.abilities.length, 0);
+  assert.equal(homeView(state, state.people.u1, true).rooms.find(item => item.lobby.id === lobbyId)?.abilities.length,
+    state.tournaments[tournamentId].abilities.length);
   assert.doesNotMatch(JSON.stringify(homeView(state, state.people.u1, true)), /passwordHash/);
   admin(state, { type: 'member', lobbyId, remove: 'u1', add: 'u3' });
   assert.throws(() => viewLobby(state, lobbyId, state.people.u1), /Доступ/);

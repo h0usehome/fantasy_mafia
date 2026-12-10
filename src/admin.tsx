@@ -3,8 +3,8 @@ import type { FormEvent, ReactNode } from 'react';
 import { ArrowLeft, ArrowRight, Check, ClipboardList, ImagePlus, LibraryBig, Plus, Swords, Trophy, UserRound, Users, X, Zap } from 'lucide-react';
 import { api, imageSrc, uploadImage } from './api.ts';
 import { Empty, Modal, SectionTitle } from './common.tsx';
-import { formats, roleLabels, stages } from './model.ts';
-import type { Ability, Admin, Entry, Home, LobbyView, Player, Result, Tournament, AbilityEffect } from './model.ts';
+import { bonusModes, formats, roleLabels, stages } from './model.ts';
+import type { Ability, Admin, Entry, Home, LobbyView, Mode, Player, Result, Tournament, AbilityEffect } from './model.ts';
 import { ResultsEditor } from './results-editor.tsx';
 import type { Command } from '../server/game.ts';
 
@@ -388,17 +388,23 @@ function SkillSets({ data, save, busy, global }: { data: Admin; save: Mutation; 
   </section>;
 }
 function readLobbyOptions(form: FormData) {
-  return { teamSize: text(form, 'teamSize') ? Number(form.get('teamSize')) : undefined,
+  return { mode: text(form, 'mode') as Mode, teamSize: text(form, 'teamSize') ? Number(form.get('teamSize')) : undefined,
     abilityCount: text(form, 'abilityCount') === '2' ? 2 as const : 1 as const,
     skillSetId: text(form, 'skillSet') || undefined, allowSpectators: form.has('spectators') };
 }
 function LobbyOptions({ data, tournamentId, lobby }: { data: Admin; tournamentId?: string; lobby?: LobbyView['lobby'] }) {
-  return <><Field title="Игроков на команду"><input type="number" name="teamSize" min="1" max="15" defaultValue={lobby?.teamSize ?? 2} required /></Field>
-    <Field title="Способностей на игрока"><select name="abilityCount" defaultValue={lobby?.abilityCount ?? 1}><option value="1">1</option><option value="2">2</option></select></Field>
-    <Field title="Набор способностей"><select key={tournamentId} name="skillSet" defaultValue={lobby?.skillSetId ?? ''}>
+  const [mode, setMode] = useState<Mode>(lobby?.mode ?? (data.relational ? 'exclusive' : 'free'));
+  return <><Field title="Режим бонусов"><select name="mode" value={mode} onChange={event => setMode(event.target.value as Mode)}>
+    {Object.entries(bonusModes).map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></Field>
+    <p className="muted">{mode === 'none' ? 'После драфта игроков участники подтверждают состав.' : mode === 'free'
+      ? 'Каждая команда выбирает бонусы из общего набора. Внутри команды один бонус можно использовать только один раз.'
+      : 'После драфта игроков участники по очереди выбирают доступные копии бонусов.'}</p>
+    {data.relational && <><Field title="Игроков на команду"><input type="number" name="teamSize" min="1" max="15" defaultValue={lobby?.teamSize ?? 2} required /></Field>
+    {mode !== 'none' && <><Field title="Бонусов на игрока"><select name="abilityCount" defaultValue={lobby?.abilityCount || 1}><option value="1">1</option><option value="2">2</option></select></Field>
+    <Field title="Набор бонусов"><select key={tournamentId} name="skillSet" defaultValue={lobby?.skillSetId ?? ''}>
       <option value="">Первый набор турнира</option>{data.skillSets?.filter(set => data.tournaments.find(item => item.id === tournamentId)?.skillSetIds?.includes(set.id) && (!set.test || data.tournaments.some(item => item.id === tournamentId && item.test)))
-        .map(set => <option key={set.id} value={set.id}>{set.name}</option>)}</select></Field>
-    <label className="check"><input type="checkbox" name="spectators" defaultChecked={lobby?.allowSpectators} />Разрешить зрителей после старта</label></>;
+        .map(set => <option key={set.id} value={set.id}>{set.name}</option>)}</select></Field></>}
+    <label className="check"><input type="checkbox" name="spectators" defaultChecked={lobby?.allowSpectators} />Разрешить зрителей после старта</label></>}</>;
 }
 function LobbyForm({ data, busy, save }: { data: Admin; busy: boolean; save: (command: Command) => Promise<void> }) {
   const [error, setError] = useState('');
@@ -406,15 +412,14 @@ function LobbyForm({ data, busy, save }: { data: Admin; busy: boolean; save: (co
   return <form className="form" onSubmit={event => {
     event.preventDefault(); const form = new FormData(event.currentTarget);
     void save({ type: 'createLobby', tournamentId, name: text(form, 'name'), password: text(form, 'password'),
-      capacity: Number(form.get('capacity')), mode: data.relational ? 'exclusive' : text(form, 'mode') as 'free' | 'exclusive',
-      ...(data.relational ? readLobbyOptions(form) : {}) }).catch(error => setError(error.message));
+      capacity: Number(form.get('capacity')), ...readLobbyOptions(form) }).catch(error => setError(error.message));
   }}>
     <Field title="Турнир"><select name="tournament" required value={tournamentId} onChange={event => setTournamentId(event.target.value)}><option value="">Выберите турнир</option>{data.tournaments.filter(t => t.status !== 'completed' && !t.deletedAt)
       .map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></Field>
     <Field title="Название лобби"><input name="name" maxLength={100} required /></Field>
     <Field title="Пароль для вступления"><input name="password" type="password" minLength={4} maxLength={100} required autoComplete="new-password" /></Field>
     <Field title="Вместимость"><input type="number" name="capacity" defaultValue={data.relational ? 5 : 6} min="2" max="30" required /></Field>
-    {data.relational ? <LobbyOptions data={data} tournamentId={tournamentId} /> : <Field title="Способности"><select name="mode"><option value="free">Свободный выбор</option><option value="exclusive">Эксклюзивный драфт</option></select></Field>}
+    <LobbyOptions data={data} tournamentId={tournamentId} />
     <ErrorText message={error} /><button className="primary" disabled={busy}>Создать лобби</button>
   </form>;
 }
