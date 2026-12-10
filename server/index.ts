@@ -239,11 +239,11 @@ app.get('/uploads/:name', async (req, res) => {
   const canPreview = user.admin && Number(preview[0]) > Date.now() &&
     secureEqual(preview[1] ?? '', sign(user.id + '/' + name + '/' + preview[0]));
   const visible = canPreview || Object.values(state.tournaments).some(tournament => {
-    if (tournament.test && user.role !== 'owner') return false;
+    if (tournament.deletedAt || tournament.test && user.role !== 'owner') return false;
     const admin = canManage(tournament.id);
     if (tournament.draft && !admin) return false;
     if (tournament.cover === path) return true;
-    const rooms = Object.values(state.lobbies).filter(lobby => lobby.tournamentId === tournament.id && (
+    const rooms = Object.values(state.lobbies).filter(lobby => lobby.tournamentId === tournament.id && !lobby.deletedAt && !lobby.cancelled && (
       lobby.members.includes(user.id) || lobby.allowSpectators && ['playing', 'completed'].includes(lobby.stage)));
     return (admin || rooms.length > 0) && tournament.roster.some(entry => (entry.image || state.players[entry.playerId]?.image) === path)
       || (admin || rooms.some(lobby => !['recruiting', 'draft'].includes(lobby.stage))) && tournament.abilities.some(ability => ability.image === path);
@@ -284,7 +284,9 @@ if (!demo && miniApp) {
         next.state = 'processing';
         next.due = now + 60_000;
         const person = state.people[next.recipient];
-        const allowed = !person?.blocked && !(next.lobbyId && state.lobbies[next.lobbyId]?.cancelled) && !(next.tournamentId && state.tournaments[next.tournamentId]?.test)
+        const room = next.lobbyId ? state.lobbies[next.lobbyId] : undefined;
+        const tournament = next.tournamentId ? state.tournaments[next.tournamentId] : undefined;
+        const allowed = !person?.blocked && !room?.cancelled && !room?.deletedAt && !tournament?.test && !tournament?.deletedAt
           && (next.key?.startsWith('draft_turn:') && !next.tournamentId || !next.kind || person?.notifications?.[next.kind] !== false);
         return { result: { next, telegramId: allowed ? person?.telegramId : undefined } };
       });

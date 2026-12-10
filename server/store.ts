@@ -46,6 +46,7 @@ export async function postgresStore(url: string): Promise<Store> {
   try {
     await sql`select auth_user_id from fantasy_private.users limit 0`;
     await sql`select id from fantasy_private.result_imports limit 0`;
+    await sql`select t.deleted_at, l.deleted_at from fantasy_private.tournaments t cross join fantasy_private.lobbies l limit 0`;
     await sql`select is_ready from fantasy_private.lobby_members limit 0`;
   } catch (error) {
     await sql.end();

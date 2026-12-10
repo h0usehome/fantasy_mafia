@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useId, useRef } from 'react';
 import type { ReactNode } from 'react';
 import { Aperture, ArrowUpRight, CircleDot, Crosshair, Eye, Flame, Gem, Layers, Orbit, Shield, Sparkles, Target, Trophy, X, Zap } from 'lucide-react';
 import { imageSrc } from './api.ts';
@@ -20,9 +20,10 @@ export function Avatar({ person, index = 0 }: { person?: Person; index?: number 
 }
 export function Modal({ title, children, close }: { title: string; children: ReactNode; close: () => void }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const titleId = useId();
   useEffect(() => { ref.current?.showModal(); }, []);
-  return <dialog ref={ref} className="modal" onCancel={event => { event.preventDefault(); close(); }}>
-    <div className="modal-title"><h2>{title}</h2><button autoFocus className="icon-button" aria-label="Закрыть" onClick={close}><X size={21} /></button></div>
+  return <dialog ref={ref} aria-labelledby={titleId} className="modal" onCancel={event => { event.preventDefault(); close(); }}>
+    <div className="modal-title"><h2 id={titleId}>{title}</h2><button autoFocus className="icon-button" aria-label="Закрыть" onClick={close}><X size={21} /></button></div>
     {children}
   </dialog>;
 }

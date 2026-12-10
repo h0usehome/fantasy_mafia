@@ -81,6 +81,8 @@ const commandSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('deleteLobby'), ...room, name: label }),
   z.object({ type: z.literal('archiveTournament'), tournamentId: id, name: label }),
   z.object({ type: z.literal('deleteTournament'), tournamentId: id, name: label }),
+  z.object({ type: z.literal('restoreLobby'), ...room, name: label }),
+  z.object({ type: z.literal('restoreTournament'), tournamentId: id, name: label }),
   z.object({ type: z.literal('preferences'), notifications }),
   z.object({ type: z.literal('testNotice') }),
   z.object({ type: z.literal('testLobby'), ...room, action: z.enum(['fill', 'auto', 'reset']) }),
@@ -145,6 +147,7 @@ export function viewLobby(state: State, lobbyId: string, me: Person): LobbyView 
   const original = getLobby(state, lobbyId);
   const tournament = getTournament(state, original.tournamentId);
   const manager = canManage(state, me, tournament.id);
+  requireGame(!original.deletedAt && !tournament.deletedAt, 'Лобби удалено', 404);
   requireGame(!original.cancelled || manager, 'Лобби отменено', 404);
   const spectator = !manager && !original.members.includes(me.id);
   requireGame(visibleTournament(state, tournament, me) && (!spectator || canSpectate(original)), 'Доступ к лобби закрыт', 403);
@@ -174,9 +177,9 @@ export function viewLobby(state: State, lobbyId: string, me: Person): LobbyView 
     standings, publication: publication?.version, publishedGames: new Set(results.map(result => result.game)).size };
 }
 export function homeView(state: State, me: Person, demo: boolean): Home {
-  const tournaments = Object.values(state.tournaments).filter(tournament => visibleTournament(state, tournament, me));
+  const tournaments = Object.values(state.tournaments).filter(tournament => !tournament.deletedAt && visibleTournament(state, tournament, me));
   const visible = new Set(tournaments.map(item => item.id));
-  const lobbies = Object.values(state.lobbies).filter(lobby => visible.has(lobby.tournamentId) && !lobby.cancelled);
+  const lobbies = Object.values(state.lobbies).filter(lobby => visible.has(lobby.tournamentId) && !lobby.cancelled && !lobby.deletedAt);
   return { me: { ...publicPerson(me), admin: me.admin, role: me.role, manages: me.manages, username: me.username, notifications: me.notifications }, demo,
     people: demo ? Object.values(state.people).map(person => ({ ...publicPerson(person), admin: person.admin })) : [],
     tournaments: tournaments.map(summary),
@@ -194,8 +197,8 @@ export function adminView(state: State, me: Person): Admin {
   const ids = new Set(tournaments.map(item => item.id));
   const lobbies = Object.values(state.lobbies).filter(lobby => ids.has(lobby.tournamentId));
   const people = Object.values(state.people).filter(person => (!person.test || me.role === 'owner') && !person.blocked);
-  return { tournaments, lobbies: lobbies.map(({ id, tournamentId, name, capacity, mode, stage, members, cancelled }) =>
-    ({ id, tournamentId, name, capacity, mode, stage, count: members.length, cancelled })), players: Object.values(state.players), abilities: Object.values(state.abilities),
+  return { tournaments, lobbies: lobbies.map(({ id, tournamentId, name, capacity, mode, stage, members, cancelled, deletedAt }) =>
+    ({ id, tournamentId, name, capacity, mode, stage, count: members.length, cancelled, deletedAt })), players: Object.values(state.players), abilities: Object.values(state.abilities),
     people: people.map(person => ({ ...publicPerson(person), admin: person.admin })),
     membershipCounts: Object.fromEntries(people.map(person => [
       person.id, lobbies.filter(lobby => lobby.members.includes(person.id)).length,
@@ -382,13 +385,33 @@ export function execute(state: State, user: Person, command: Command): Effect {
     return noChange;
   }
   requireGame(ordinary || (scope ? canManage(state, actor, scope) : globalAdmin(state, actor)), 'Требуются права администратора', 403);
-  const lifecycle = type === 'cancelLobby' || type === 'deleteLobby' || type === 'archiveTournament' || type === 'deleteTournament';
+  requireGame(!context?.deletedAt || type === 'restoreTournament' || type === 'deleteTournament', 'Турнир удалён', 404);
+  requireGame(!lobby?.deletedAt || type === 'restoreLobby' || type === 'deleteLobby', 'Лобби удалено', 404);
+  const lifecycle = type === 'cancelLobby' || type === 'deleteLobby' || type === 'archiveTournament' || type === 'deleteTournament' ||
+    type === 'restoreLobby' || type === 'restoreTournament';
   if (lifecycle && context) {
     requireGame(state.relational, 'Операция доступна в режиме Telegram');
     requireGame(command.name === (lobby?.name ?? context.name), 'Название изменилось. Откройте подтверждение заново');
-    if (type === 'deleteLobby' || type === 'deleteTournament') {
-      requireGame(context.test && actor.role === 'owner', 'Удалять тестовые данные может только владелец', 403);
-      state.removal = { kind: lobby ? 'lobby' : 'tournament', id: lobby?.id ?? context.id, actorId: actor.id };
+    const time = new Date().toISOString();
+    const deleting = type === 'deleteLobby' || type === 'deleteTournament';
+    const target = lobby ?? context;
+    if (deleting) {
+      if (target.deletedAt) return noChange;
+      if (context.test) {
+        requireGame(actor.role === 'owner', 'Удалять тестовые данные может только владелец', 403);
+        state.removal = { kind: lobby ? 'lobby' : 'tournament', id: target.id, actorId: actor.id };
+      } else {
+        target.deletedAt = time;
+        for (const notice of state.outbox) {
+          if (lobby ? notice.lobbyId === lobby.id : notice.tournamentId === context.id) notice.state = 'cancelled';
+        }
+      }
+    }
+    if (type === 'restoreLobby' || type === 'restoreTournament') {
+      if (!target.deletedAt) return noChange;
+      requireGame(!lobby || context.status !== 'completed' || lobby.stage === 'completed' || lobby.cancelled,
+        'Лобби было удалено до завершения турнира. Возобновить его после итоговой публикации нельзя');
+      delete target.deletedAt;
     }
     if (type === 'cancelLobby' && lobby) {
       requireGame(!['playing', 'completed'].includes(lobby.stage), 'Запущенное лобби нельзя отменить');
@@ -402,9 +425,9 @@ export function execute(state: State, user: Person, command: Command): Effect {
       if (context.archived) return noChange;
       context.archived = true;
     }
-    state.audit.push({ time: new Date().toISOString(), actor: actor.name, actorId: actor.id, action: type,
-      tournamentId: type === 'deleteTournament' ? undefined : context.id,
-      lobbyId: type === 'deleteLobby' ? undefined : lobby?.id, detail: command.name });
+    state.audit.push({ time, actor: actor.name, actorId: actor.id, action: type,
+      tournamentId: state.removal?.kind === 'tournament' ? undefined : context.id,
+      lobbyId: state.removal?.kind === 'lobby' ? undefined : lobby?.id, detail: command.name });
     return { users: catalogUsers(state) };
   }
   requireGame(!lobby?.cancelled, 'Лобби отменено', 404);
@@ -553,7 +576,7 @@ export function execute(state: State, user: Person, command: Command): Effect {
     if (state.relational) {
       requireGame(input.status === (previous?.status ?? 'upcoming'), 'Запускайте и завершайте турнир через лобби');
       requireGame(!input.test || actor.role === 'owner', 'Тестовый режим доступен только владельцу', 403);
-      const related = Object.values(state.lobbies).filter(room => room.tournamentId === previous?.id && !room.cancelled);
+      const related = Object.values(state.lobbies).filter(room => room.tournamentId === previous?.id && !room.cancelled && !room.deletedAt);
       const modeChanged = previous && Boolean(previous.test) !== Boolean(input.test);
       if (modeChanged) requireGame(actor.role === 'owner' && previous.status === 'upcoming'
         && !(state.results[previous.id]?.length) && related.every(room => room.stage === 'recruiting' && !room.picks.length &&
@@ -736,7 +759,7 @@ export function execute(state: State, user: Person, command: Command): Effect {
     const selected = command.games ?? [...new Set(drafts.map(row=>row.game))];
     requireGame(drafts.length > 0 && selected.every(game => drafts.some(row => row.game === game)), 'В выбранных играх есть игры без результатов');
     if (state.relational) requireGame(state.imports?.[tournament.id]?.length, 'Сначала подтвердите импорт CSV');
-    const playing = Object.values(state.lobbies).filter(room => room.tournamentId === tournament.id && !room.cancelled && ['playing', 'completed'].includes(room.stage));
+    const playing = Object.values(state.lobbies).filter(room => room.tournamentId === tournament.id && !room.cancelled && !room.deletedAt && ['playing', 'completed'].includes(room.stage));
     const replaying = tournament.test && playing.some(room => room.stage === 'playing' && room.resetAt);
     const affected = replaying ? playing.filter(room => room.stage === 'playing') : playing;
     const last = state.publications?.findLast(item => item.tournamentId === tournament.id);
@@ -751,7 +774,7 @@ export function execute(state: State, user: Person, command: Command): Effect {
         const games = new Set(results.map(row => row.game));
         requireGame(games.size === tournament.games, 'Для итоговой публикации добавьте результаты всех партий');
         requireGame(Object.values(state.lobbies).filter(room => room.tournamentId === tournament.id)
-          .every(room => room.cancelled || room.stage === 'recruiting' && !room.members.length || ['playing', 'completed'].includes(room.stage)), 'Завершите драфт и запустите действующие лобби или отмените их');
+          .every(room => room.cancelled || room.deletedAt || room.stage === 'recruiting' && !room.members.length || ['playing', 'completed'].includes(room.stage)), 'Завершите драфт и запустите действующие лобби или отмените их');
       }
       const standings = Object.fromEntries(affected.map(room => [room.id,
         calculateStandings(tournament, room, results, [])]));
@@ -808,6 +831,7 @@ export function execute(state: State, user: Person, command: Command): Effect {
 
 export function planImport(state: State, actor: Person, tournamentId: string, csv: string, aliases: Record<string, string>) {
   const tournament = getTournament(state, tournamentId);
+  requireGame(!tournament.deletedAt, 'Турнир удалён', 404);
   requireGame(visibleTournament(state, tournament, actor) && canManage(state, actor, tournamentId), 'Требуются права администратора', 403);
   const players = tournament.roster.flatMap(entry => (entry.scoreIds ?? [entry.playerId]).map(id => ({
     id, name: id === entry.playerId && entry.nickname ? entry.nickname : state.players[id].nickname,
@@ -849,7 +873,7 @@ export function planImport(state: State, actor: Person, tournamentId: string, cs
   const touched = [...new Set(players.map(player=>player.id).filter(id=>oldTotals[id]!==newTotals[id]))];
   const base = createHash('sha256').update(JSON.stringify([tournament.roster, [...previous].sort(compareResults),
     state.imports?.[tournamentId]?.at(-1)?.id, state.publications?.findLast(item => item.tournamentId === tournamentId)?.id])).digest('hex');
-  const teams = Object.values(state.lobbies).filter(room=>room.tournamentId===tournamentId && !room.cancelled && ['waiting','playing','completed'].includes(room.stage))
+  const teams = Object.values(state.lobbies).filter(room=>room.tournamentId===tournamentId && !room.cancelled && !room.deletedAt && ['waiting','playing','completed'].includes(room.stage))
     .map(room=>({lobby:room.name,scores:calculateStandings(tournament,room,rows,[]).map(({userId,place,total})=>({
       name:state.people[userId].name,place,total,
     }))}));

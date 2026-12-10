@@ -77,6 +77,10 @@ export async function persist(tx: TransactionSql, rows: Rows, before: State, aft
   }
   for (const [id, tournament] of changed(after.tournaments, before.tournaments)) {
     const old = before.tournaments[id];
+    if (old && tournament.deletedAt !== old.deletedAt) {
+      await tx`update fantasy_private.tournaments set deleted_at = ${tournament.deletedAt ?? null} where id = ${id}`;
+      continue;
+    }
     await save('tournaments', { id, name: tournament.name, description: tournament.description, starts_at: tournament.start || null,
       ends_at: tournament.end || null, cover_url: tournament.cover || null, status: tournament.draft ? 'draft' : tournament.status,
       archived: tournament.archived ?? false, is_test: tournament.test ?? false, game_count: tournament.games, created_by: tournament.createdBy ?? null }, ['id']);
@@ -123,6 +127,10 @@ export async function persist(tx: TransactionSql, rows: Rows, before: State, aft
   const memberId = (lobbyId: string, userId: string) => memberIds.get(lobbyId + '/' + userId) as string;
   for (const [id, lobby] of changed(after.lobbies, before.lobbies)) {
     const previous = before.lobbies[id];
+    if (previous && lobby.deletedAt !== previous.deletedAt) {
+      await tx`update fantasy_private.lobbies set deleted_at = ${lobby.deletedAt ?? null} where id = ${id}`;
+      continue;
+    }
     const tournament = after.tournaments[lobby.tournamentId];
     await save('lobbies', { id, tournament_id: lobby.tournamentId, name: lobby.name, max_members: lobby.capacity, status: lobby.cancelled ? 'cancelled' : statuses[lobby.stage],
       allow_spectators: lobby.allowSpectators ?? false, created_by: lobby.createdBy ?? null, turn_revision: lobby.turn,

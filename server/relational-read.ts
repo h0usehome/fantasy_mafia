@@ -110,7 +110,7 @@ export function materialize(rows: Rows): State {
       size: roster.length, games: row.game_count ?? Math.max(1, ...games.map(game => game.game_number)), roster, skillSetIds,
       abilities: [...abilityIds].map(id => state.abilities[id]), abilityCount: 1, roles: Object.keys(roleLabels), events: [],
       status: row.status === 'active' || row.status === 'completed' ? row.status : 'upcoming',
-      draft: row.status === 'draft', test: row.is_test, archived: row.archived, scoringRuleId: settings?.scoring_rule_id ?? undefined,
+      draft: row.status === 'draft', test: row.is_test, archived: row.archived, deletedAt: row.deleted_at ?? undefined, scoringRuleId: settings?.scoring_rule_id ?? undefined,
       scoringDefaults: rule?.rules.entry_defaults ? { name: rule.name, ...rule.rules.entry_defaults } : undefined, createdBy: row.created_by ?? undefined,
     };
     state.tournaments[row.id] = tournament;
@@ -141,7 +141,7 @@ export function materialize(rows: Rows): State {
     const members = same(rows.lobby_members, 'lobby_id', id).filter(member => member.status === 'active')
       .sort((a, b) => a.joined_at.localeCompare(b.joined_at));
     state.lobbies[id] = {
-      id, tournamentId: row.tournament_id, name: row.name, capacity: row.max_members, stage, cancelled: row.status === 'cancelled', mode: 'exclusive',
+      id, tournamentId: row.tournament_id, name: row.name, capacity: row.max_members, stage, cancelled: row.status === 'cancelled', deletedAt: row.deleted_at ?? undefined, mode: 'exclusive',
       passwordHash: invite?.password_hash ?? '', inviteActive: invite?.is_active ?? false, inviteExpires: invite?.expires_at ?? undefined,
       allowSpectators: row.allow_spectators, allowReassignment: settings?.allow_skill_reassignment ?? true, resetAt: row.last_test_reset_at ?? undefined,
       createdBy: row.created_by ?? undefined, teamSize: settings?.players_per_team, abilityCount: settings?.skills_per_player, skillSetId: settings?.skill_set_id,

@@ -93,6 +93,30 @@ test('PostgreSQL: два подключения, независимые драф
     const [draftCount] = await sql`select count(*)::int as total from fantasy_private.drafts where lobby_id = ${selfService}`;
     assert.equal(draftCount.total, 1);
     await assert.rejects(play(ordinary, { type: 'leave', lobbyId: selfService }), /до начала драфта/);
+    const realLobbyRemoval = { type: 'deleteLobby', lobbyId: selfService, name: automatic.name } as const;
+    await assert.rejects(play(ordinary, realLobbyRemoval), /права администратора/);
+    await play(scoped, realLobbyRemoval);
+    const hiddenLobby = await second.read();
+    assert.ok(hiddenLobby.lobbies[selfService].deletedAt);
+    assert.equal(homeView(hiddenLobby, hiddenLobby.people[ordinary], false).lobbies.some(item => item.id === selfService), false);
+    assert.throws(() => viewLobby(hiddenLobby, selfService, hiddenLobby.people[owner]), /Лобби удалено/);
+    assert.ok(homeView(hiddenLobby, hiddenLobby.people[owner], false).lobbies.some(item => item.id === c));
+    assert.equal(hiddenLobby.outbox.some(item => item.lobbyId === selfService), false);
+    await play(scoped, { type: 'restoreLobby', lobbyId: selfService, name: automatic.name });
+    const restored = (await second.read()).lobbies[selfService];
+    assert.deepEqual(restored, automatic);
+
+    const realName = start.tournaments[realTournament].name;
+    await assert.rejects(play(ordinary, { type: 'deleteTournament', tournamentId: realTournament, name: realName }), /права администратора/);
+    await run({ type: 'deleteTournament', tournamentId: realTournament, name: realName });
+    const hiddenTournament = await second.read();
+    assert.equal(homeView(hiddenTournament, hiddenTournament.people[owner], false).lobbies.some(item => item.id === c), false);
+    assert.ok(adminView(hiddenTournament, hiddenTournament.people[owner]).tournaments.find(item => item.id === realTournament)?.deletedAt);
+    assert.throws(() => viewLobby(hiddenTournament, c, hiddenTournament.people[owner]), /Лобби удалено/);
+    await assert.rejects(run({ type: 'createLobby', tournamentId: realTournament, name: 'Closed', password: 'local-pass', capacity: 2, mode: 'exclusive' }), /Турнир удалён/);
+    await run({ type: 'restoreTournament', tournamentId: realTournament, name: realName });
+    assert.deepEqual((await second.read()).lobbies[selfService], automatic);
+
     await run({ type: 'testLobby', lobbyId: a, action: 'fill' });
     await run({ type: 'control', lobbyId: a, action: 'start' });
     const active = (await db.read()).lobbies[a];
