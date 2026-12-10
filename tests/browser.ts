@@ -46,6 +46,20 @@ try {
   const b = await other.newPage();
   const c = await observer.newPage();
   for (const page of [a, b, c]) page.on('pageerror', error => errors.push(error.message));
+  const cold = await other.newPage();
+  let attempts = 0;
+  await cold.route('**/api/home', route => {
+    if (++attempts > 2) return route.continue();
+    return route.fulfill({ status: 503, json: { error: 'Сервер пока недоступен', code: 'upstream_unavailable' } });
+  });
+  await cold.goto(origin + '/?lobby=main-table#original-fragment');
+  await cold.getByText('Открываем приложение…', { exact: true }).waitFor();
+  await cold.getByText('Первое открытие после перерыва может занять около минуты.').waitFor();
+  await cold.locator('.arena').waitFor();
+  assert.ok(attempts >= 3);
+  assert.ok(cold.url().endsWith('/?lobby=main-table#original-fragment'));
+  await cold.close();
+
   await a.goto(origin);
   await b.goto(origin + '/?lobby=main-table');
   await c.goto(origin + '/?lobby=main-table');

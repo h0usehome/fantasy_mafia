@@ -3,7 +3,7 @@ import type { Command } from '../server/game.ts';
 
 export class ApiError extends Error {
   status: number;
-  constructor(status: number, message: string) { super(message); this.status = status; }
+  constructor(status: number, message: string, readonly code?: string) { super(message); this.status = status; }
 }
 export async function api<T>(path: string, body?: unknown): Promise<T> {
   const user = sessionStorage.getItem('mf-demo-user');
@@ -14,7 +14,7 @@ export async function api<T>(path: string, body?: unknown): Promise<T> {
     body: body === undefined ? undefined : JSON.stringify(body), cache: 'no-store', signal: AbortSignal.timeout(10000) })
     .catch(() => { throw new ApiError(0, 'Не удалось связаться с сервером. Проверьте соединение'); });
   const data = await response.json().catch(() => null);
-  if (!response.ok) throw new ApiError(response.status, data?.error ?? 'Не удалось связаться с сервером');
+  if (!response.ok) throw new ApiError(response.status, data?.error ?? 'Не удалось связаться с сервером', data?.code);
   return data;
 }
 export const act = (command: Command) => api<{ id?: string; replayed?: boolean }>('actions', command);
@@ -59,9 +59,24 @@ function readyMiniApp(telegram?: TelegramApp) {
   telegram.ready();
   telegram.expand();
 }
-export async function loadHome(): Promise<Home> {
+async function getHome(waitForServer: boolean): Promise<Home> {
+  const deadline = Date.now() + 90_000;
+  for (;;) {
+    try { return await api<Home>('home'); }
+    catch (error) {
+      if (!waitForServer || !(error instanceof ApiError) || error.code !== 'upstream_unavailable') throw error;
+      if (Date.now() >= deadline) throw new ApiError(503, 'Сервер пока недоступен. Попробуйте ещё раз.');
+      await new Promise(resolve => window.setTimeout(resolve, 3000));
+    }
+  }
+}
+
+export async function loadHome(waitForServer = false): Promise<Home> {
+  if (waitForServer && (telegramApp()?.initData || location.hash.includes('tgWebAppData='))) {
+    void loadTelegram().then(app => { if (app?.initData) readyMiniApp(app); });
+  }
   try {
-    const home = await api<Home>('home');
+    const home = await getHome(waitForServer);
     if (!home.demo && !initializedMiniApp) void loadTelegram().then(readyMiniApp);
     return home;
   }

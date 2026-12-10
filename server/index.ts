@@ -19,6 +19,8 @@ const built = process.argv.includes('--production');
 const port = Number(process.env.PORT ?? 5173);
 const origin = demo ? null : new URL(required('APP_URL'));
 if (origin && origin.protocol !== 'https:') throw new Error('APP_URL must use HTTPS');
+const miniApp = !demo && process.env.MINI_APP_URL?.trim() ? new URL(process.env.MINI_APP_URL.trim()) : origin;
+if (miniApp && (miniApp.protocol !== 'https:' || miniApp.username || miniApp.password)) throw new Error('MINI_APP_URL must use HTTPS');
 const secret = demo ? randomBytes(32).toString('hex') : required('SESSION_SECRET', 32);
 const token = demo ? '' : required('TELEGRAM_BOT_TOKEN');
 const webhookSecret = demo ? '' : (process.env.TELEGRAM_WEBHOOK_SECRET?.trim() ?? '');
@@ -259,15 +261,15 @@ app.get('/uploads/:name', async (req, res) => {
 });
 
 app.post('/api/telegram/webhook', async (req, res) => {
-  if (demo || !origin || !webhookSecret || !secureEqual(req.get('x-telegram-bot-api-secret-token') ?? '', webhookSecret)) throw new GameError(404, 'Маршрут не найден');
+  if (demo || !miniApp || !webhookSecret || !secureEqual(req.get('x-telegram-bot-api-secret-token') ?? '', webhookSecret)) throw new GameError(404, 'Маршрут не найден');
   const message = req.body?.message;
   if (message?.chat?.type === 'private' && Number.isSafeInteger(message.chat.id) && /^\/start(?:\s|$)/.test(message.text ?? '')) {
-    const delivery = await sendTelegram(token, String(message.chat.id), 'Соберите команду для турнира по спортивной мафии.', origin.href);
+    const delivery = await sendTelegram(token, String(message.chat.id), 'Соберите команду для турнира по спортивной мафии.', miniApp.href);
     if (!delivery.ok && delivery.retry) throw new GameError(503, 'Telegram временно недоступен');
   }
   res.sendStatus(200);
 });
-if (!demo && origin) {
+if (!demo && miniApp) {
   let sending = false;
   setInterval(async () => {
     if (sending) return;
@@ -288,7 +290,7 @@ if (!demo && origin) {
       });
       if (!result) return;
       const { next, telegramId } = result;
-      const link = new URL(origin.href);
+      const link = new URL(miniApp.href);
       if (next.lobbyId) link.searchParams.set('lobby', next.lobbyId);
       const delivery = telegramId ? await sendTelegram(token, telegramId, next.text, link.href).catch(() => ({ ok: false, retry: true, delay: 0 }))
         : { ok: false, retry: false, delay: 0 };

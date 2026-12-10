@@ -30,6 +30,7 @@ function App() {
   const [admin, setAdmin] = useState<Admin>();
   const [connection, setConnection] = useState<Connection>('connecting');
   const [loadError, setLoadError] = useState('');
+  const [slowStart, setSlowStart] = useState(false);
   const [roomError, setRoomError] = useState('');
   const [joining, setJoining] = useState<LobbySummary>();
   const [joinError, setJoinError] = useState('');
@@ -40,7 +41,7 @@ function App() {
 
   const refresh = useCallback(async () => {
     const request = ++refreshNumber.current;
-    const next = await loadHome();
+    const next = await loadHome(!homeRef.current);
     if (request === refreshNumber.current) {
       homeRef.current = next;
       setHome(next);
@@ -58,7 +59,12 @@ function App() {
     setRoomError('');
     window.scrollTo(0, 0);
   }
-  const boot = useCallback(() => { void refresh().catch(error => setLoadError(error.message)); }, [refresh]);
+  const boot = useCallback(() => {
+    setLoadError('');
+    setSlowStart(false);
+    const timer = window.setTimeout(() => setSlowStart(true), 3500);
+    void refresh().catch(error => setLoadError(error.message)).finally(() => window.clearTimeout(timer));
+  }, [refresh]);
   useEffect(boot, [boot]);
   useEffect(() => {
     function back() { setVisited(true); setRoute(currentRoute()); setExtra(undefined); setRoomError(''); }
@@ -124,7 +130,9 @@ function App() {
     } finally { setBusy(false); }
   }
   if (!home) return <div className="loading"><Brand />{loadError ? <><p role="alert">{loadError}</p><button className="primary" onClick={boot}>Повторить</button></>
-    : <p>Подключаемся к турниру…</p>}</div>;
+    : <div role="status"><p>Открываем приложение…</p>
+      {slowStart && <small>Первое открытие после перерыва может занять около минуты.</small>}
+    </div>}</div>;
   const { me } = home;
   const room = route.lobby ? home.rooms.find(item => item.lobby.id === route.lobby) ?? (extra?.lobby.id === route.lobby ? extra : undefined) : undefined;
   const roomActor = me.role === 'owner' && room?.tournament.test

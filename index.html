@@ -5,9 +5,15 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="theme-color" content="#141013" />
   <title>Mafia Fantasy</title>
+  <style>
+    html { background: #141013; color: #faf2ef; }
+    body { margin: 0; }
+    .startup { min-height: 100vh; min-height: 100dvh; display: grid; place-content: center; justify-items: center; gap: 12px; font: 500 16px system-ui, sans-serif; text-align: center; }
+    .startup strong { color: #efa0a0; font-size: 22px; }
+  </style>
 </head>
 <body>
-  <div id="root"></div>
+  <div id="root"><div class="startup" role="status"><strong>Mafia Fantasy</strong><span>Открываем приложение…</span></div></div>
   <script type="module" src="/src/main.tsx"></script>
 </body>
 </html>
